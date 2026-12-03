@@ -2,40 +2,28 @@
 
 # HotReloadKit
 
-Edit SwiftUI or UIKit code in Xcode, press **⌘S**, and see the change in your running iOS Simulator app. Once the target is configured, Xcode starts the reload engine when you press **⌘R**.
+**Hot reload for SwiftUI and UIKit in the iOS Simulator.** Save a Swift edit and see it on the screen you're already working on. For supported changes such as spacing, colors, and view bodies, you can iterate without rebuilding or relaunching the app.
 
-[![A text edit in Xcode appears in the running Simulator](docs/media/hotreloadkit-xcode.gif)](docs/media/hotreloadkit-xcode.mp4)
+Coding agents can use the same workflow. They can verify that a specific save was applied, then inspect the result in the Simulator before making the next edit.
 
-## Try your first reload
+[Installation](#installation) · [Usage](#usage) · [Coding agents](#coding-agents) · [Examples](#examples)
 
-You'll need Xcode 16.3 or later, Python 3.9 or later, and an iOS Simulator. The first Debug build needs network access to fetch the pinned engine dependencies.
+## Installation
 
-1. Clone this repository and open [SwiftUIDemo.xcodeproj](Examples/SwiftUI/SwiftUIDemo.xcodeproj).
-2. Select the **SwiftUIDemo** scheme and an iOS Simulator, then press **⌘R**.
-3. With the app still running, change the string inside `Text(...)` in [ContentView.swift](Examples/SwiftUI/SwiftUIDemo/ContentView.swift). Press **⌘S**. Your new text should appear on the same screen.
+You'll need Xcode 16.3 or later, Python 3.9 or later, and an iOS app in a Git worktree. Hot reload runs in Debug on the iOS Simulator. The Swift library supports apps targeting iOS 15 or later.
 
-Prefer UIKit? Open [UIKitDemo.xcodeproj](Examples/UIKit/UIKitDemo.xcodeproj) and change the label text in [ContentViewController.render()](Examples/UIKit/UIKitDemo/ContentViewController.swift). Both examples include the target configuration below.
+1. In your app's Xcode project, choose **File → Add Package Dependencies** and enter `https://github.com/erzailham/hotreloadkit.git`. Set **Dependency Rule** to **Branch**, enter `main`, and add the **HotReloadKit** product to your app target. If you're using a local checkout, choose **Add Local**.
+2. Choose **File → Packages → Enable Hot Reload**. Select your iOS app target and allow the plugin to update the project.
 
-## Add it to your app
+The plugin sets up the Debug configuration and Run Script phase. It downloads its project editor on first use, and the first Debug build fetches the reload engine dependencies. Commit the generated `HotReloadKit` folder inside your `.xcodeproj` so teammates can build without repeating setup. After updating the package, run **Enable Hot Reload** again to refresh those files.
 
-HotReloadKit supports iOS 15 and later. The package provides the Swift API. A Debug build phase prepares the engine on your Mac. Set up both once per app target.
+[CLI and manual setup](docs/cli.md#configure-an-xcode-app-target)
 
-1. Keep a local checkout of HotReloadKit at a stable path. In Xcode, choose **File → Add Package Dependencies → Add Local**, select that checkout, and link the **HotReloadKit** product to your app target.
-2. If your app already has a Debug `.xcconfig`, include [HotReloadKit-Debug.xcconfig](Tools/Xcode/HotReloadKit-Debug.xcconfig) from that file using a relative `#include` path. Otherwise, add the supplied file to the Xcode project by reference, then select it for the app target under **Project → Info → Configurations → Debug**.
-3. In the app target’s **Build Phases**, add a **Run Script** phase with the script below. Replace the launcher path with your checkout’s executable and `MyApp` with your Swift source directory. The app project and watched sources must be in the same Git worktree. Repeat `--source` for additional directories.
-
-```sh
-if [ "$HOTRELOADKIT_ENABLED" = YES ]; then
-    cd "$SRCROOT" || exit 1
-    exec "/path/to/hotreloadkit/hotreloadkit" xcode-prepare --source "$SRCROOT/MyApp"
-fi
-```
-
-After adding the SwiftUI modifier or UIKit handler below, run the app in Debug on an iOS Simulator. Change a visible string in a watched Swift file and press **⌘S**. If the screen stays the same, check the [session status and reload result](#verify-a-save-from-a-coding-agent).
+## Usage
 
 ### SwiftUI
 
-Apply the modifier to the view you want to refresh, then run the app on a Simulator.
+Import `HotReloadKit` and wrap the view you want to refresh.
 
 ```swift
 import HotReloadKit
@@ -51,62 +39,48 @@ struct MyApp: App {
 }
 ```
 
-A reload recreates the wrapped view tree. Put the modifier around a smaller subtree if you want to preserve state above it. For an on-screen status badge, use `HotReloadRoot { ContentView() }`.
+The modifier recreates the wrapped view tree on reload. Put it on a smaller view to keep navigation and state owned by a parent. Use `HotReloadRoot { ContentView() }` to show a reload status badge.
 
 ### UIKit
 
-Install the handler in `application(_:didFinishLaunchingWithOptions:)`. Keep its subscription in an AppDelegate property. In the handler, call your visible controller’s `render()` method to reapply text, fonts, or layout. The callback runs on the main actor.
+Call `HotReload.onReload` in `application(_:didFinishLaunchingWithOptions:)` and store the returned `AnyCancellable` on your app delegate. In the callback, call the visible controller's `render()` method to reapply text, styling, and layout. [AppDelegate example](Examples/UIKit/UIKitDemo/AppDelegate.swift) · [View controller example](Examples/UIKit/UIKitDemo/ContentViewController.swift)
 
-```swift
-import Combine
-import HotReloadKit
-import UIKit
+### Save your first edit
 
-@main
-final class AppDelegate: UIResponder, UIApplicationDelegate {
-    private var reloadObservation: AnyCancellable?
+Run your app in **Debug** on a selected iOS Simulator with **⌘R**. Open a screen that uses HotReloadKit, change a string or a style in its Swift file, and press **⌘S**. The change should appear while the app stays open.
 
-    func application(
-        _ application: UIApplication,
-        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
-    ) -> Bool {
-        reloadObservation = HotReload.onReload { [weak application] in
-            guard let application else { return }
-            for case let scene as UIWindowScene in application.connectedScenes
-            where scene.activationState == .foregroundActive || scene.activationState == .foregroundInactive {
-                let controller = scene.windows.first(where: \.isKeyWindow)?.rootViewController
-                (controller as? ContentViewController)?.render()
-            }
-        }
-        return true
-    }
-}
-```
-
-The [example AppDelegate](Examples/UIKit/UIKitDemo/AppDelegate.swift) resolves the root controller of each foreground scene. Its [view controller](Examples/UIKit/UIKitDemo/ContentViewController.swift) sets up the hierarchy once in `viewDidLoad()` and updates it in `render()`.
-
-## What can I change?
-
-| Save and reload | Rebuild with ⌘R |
+| Reload with ⌘S | Rebuild with ⌘R |
 | --- | --- |
-| SwiftUI view bodies, method implementations, UIKit text and styling applied by your handler | Stored properties, signatures, enum cases, generics, assets, package manifests, macros, or an app extension running in another process |
+| SwiftUI view bodies, method implementations, and UIKit updates applied by your reload handler | Stored properties, function signatures, enum cases, generics, assets, package manifests, macros, and extensions running in a separate process |
 
-Hot reload runs in Debug on the iOS Simulator. Release builds and physical devices use the ordinary view and skip the reload handler.
+In Release builds and on physical devices, the SwiftUI modifier passes through the view and the UIKit handler stays inactive.
 
-## Verify a save from a coding agent
+## Coding agents
 
-From the app’s Git worktree, use the checkout’s launcher to inspect the session, then wait for the file you just saved.
+Copy the [HotReloadKit skill](.agents/skills/hotreloadkit) into `.agents/skills/` in your app repository. Leave your app running on the screen you want the agent to edit. From the app's Git worktree, the agent can check the running session and wait for the result of each save.
 
 ```sh
-hotreloadkit status --json
-hotreloadkit wait MyApp/ContentView.swift --json
+HOTRELOADKIT="./MyApp.xcodeproj/HotReloadKit/Support/hotreloadkit"
+"$HOTRELOADKIT" status --json
+"$HOTRELOADKIT" wait MyApp/ContentView.swift --session SESSION_ID --json
 ```
 
-Use the executable’s full path if it’s outside your PATH. A `reloaded` result confirms the engine applied that save. Inspect the Simulator to confirm the visible result. For a separate app repository, copy the [hotreloadkit skill folder](.agents/skills/hotreloadkit) into its `.agents/skills/` directory. The [CLI guide](docs/cli.md) covers scripted launches, session paths, and failure diagnostics.
+Replace the app paths with yours and use the `session_id` returned by `status`. If several apps or Simulators are running, pass `--bundle-id` and `--simulator` to `status` to select the right one. A `reloaded` result confirms the engine applied that save. The agent can inspect the screen, refine the UI, and save again in the same session.
+
+## Troubleshooting
+
+If a saved edit doesn't appear, run `"$HOTRELOADKIT" doctor MyApp/ContentView.swift` with the launcher path above. It can tell you whether the file is watched and show any compiler errors for that save. [Diagnosing a save](docs/cli.md#diagnose-a-save)
+
+## Examples
+
+[![A Swift edit in Xcode updates the running Simulator](docs/media/hotreloadkit-xcode.gif)](docs/media/hotreloadkit-xcode.mp4)
+
+- **SwiftUI.** Open [SwiftUIDemo.xcodeproj](Examples/SwiftUI/SwiftUIDemo.xcodeproj) and run it on a Simulator. Open **Deep work**, turn on **Show notes**, then change the card color in [ContentView.swift](Examples/SwiftUI/SwiftUIDemo/ContentView.swift) and save. The detail screen and toggle stay in place. [Watch the detail reload](docs/media/hotreloadkit-detail.mp4)
+- **UIKit.** Open [UIKitDemo.xcodeproj](Examples/UIKit/UIKitDemo.xcodeproj), run it on a Simulator, then edit the label in [ContentViewController.swift](Examples/UIKit/UIKitDemo/ContentViewController.swift) and save.
 
 ## Contributing
 
-Run `python3 -m unittest discover -s Tests/CLI` for the launcher tests. For runtime changes, run the affected example and verify a saved edit using the steps above. When reporting a reload issue, include your Xcode and Simulator versions, the edit, and the diagnostic from `wait --json`.
+Run `python3 -m unittest discover -s Tests/CLI` for the launcher tests. For runtime changes, run the affected example and verify a saved edit in the Simulator. Include your Xcode and Simulator versions, the Swift edit, and the `wait --json` output when reporting a reload issue.
 
 ## License
 

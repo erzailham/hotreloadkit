@@ -1,5 +1,30 @@
 # Command-line guide
 
+## Configure an Xcode app target
+
+The [Xcode installation](../README.md#installation) places the launcher at `MyApp.xcodeproj/HotReloadKit/Support/hotreloadkit`. Use that path for `status`, `wait`, and `doctor`. The Xcode command watches directories that contain Swift files in the selected app target. If you need to specify the folders, enter `--source MyApp` in the command's arguments. Repeat `--source` for additional folders.
+
+### Set up from a terminal
+
+From the app's Git worktree, run `hotreloadkit setup --project MyApp.xcodeproj --target MyApp --source MyApp`. Install the Xcodeproj Ruby gem with `gem install --user-install xcodeproj` if setup asks for it. The preview shows the local package reference, Debug configuration, and script. Pass `--apply` after reviewing the preview.
+
+Setup includes your existing target Debug configuration from the generated file and stores package and launcher paths relative to the Xcode project. Commit the generated configuration under the `.xcodeproj` and keep the HotReloadKit checkout at the same relative location on other machines. For generated Xcode projects, make the equivalent changes in the project generator. Add the [SwiftUI modifier or UIKit handler](../README.md#usage) before running the app.
+
+### Set up manually in Xcode
+
+1. Keep a local checkout of HotReloadKit at a stable path. In Xcode, choose **File → Add Package Dependencies → Add Local**, select that checkout, and link the **HotReloadKit** product to your app target.
+2. If your app already has a Debug `.xcconfig`, include [HotReloadKit-Debug.xcconfig](../Tools/Xcode/HotReloadKit-Debug.xcconfig) from that file using a relative `#include` path. Otherwise, add the supplied file to the Xcode project by reference, then select it for the app target under **Project → Info → Configurations → Debug**.
+3. In the app target's **Build Phases**, add a **Run Script** phase with the script below. Replace the launcher path with your checkout's executable and `MyApp` with your Swift source directory. The app project and watched sources must be in the same Git worktree. Repeat `--source` for additional directories.
+
+```sh
+if [ "$HOTRELOADKIT_ENABLED" = YES ]; then
+    cd "$SRCROOT" || exit 1
+    exec "/path/to/hotreloadkit/hotreloadkit" xcode-prepare --source "$SRCROOT/MyApp"
+fi
+```
+
+## Launch from the terminal
+
 Keep the checkout together. Run its launcher by absolute path or symlink it onto your PATH. Run `launch` from the app's Git worktree and pass its Xcode project path, scheme, built `.app` name, and simulator UUID. Repeat `--source` for each Swift source directory to watch.
 
 ```sh
@@ -38,3 +63,20 @@ Each result is one JSON object on stdout with `schema_version: 1` and a `status`
 
 - `status` returns `ready` (exit **0**) once the watcher is ready and that same app process is still running. A ready result identifies the session, simulator UUID, bundle ID, PID, watched source roots, and event log. `starting`, `no_session`, `stopped`, `unknown` (an older session without launch metadata), and `error` return exit **2**.
 - `wait --json` matches the exact modification time captured when it starts. `reloaded` (exit **0**) and `failed` (exit **1**) include the underlying `event`. Read `event.diagnostics` for failures. `timeout`, `unwatched`, `no_session`, and `error` return exit **2**. A `reloaded` event confirms the engine applied the code. Check the Simulator to verify its visual effect.
+
+### Select a running app
+
+```sh
+hotreloadkit status --bundle-id com.example.MyApp --simulator SIMULATOR_UUID --json
+hotreloadkit wait MyApp/ContentView.swift --session SESSION_ID --json
+```
+
+Copy `session_id` from the status result into the second command. You can combine `--bundle-id`, `--simulator`, and `--session` on `status`, `wait`, and `doctor`. Without a selector, these commands use the worktree's current session. With a bundle or Simulator selector, they prefer the latest matching live session.
+
+### Diagnose a save
+
+```sh
+hotreloadkit doctor MyApp/ContentView.swift --session SESSION_ID --json
+```
+
+Omit the file to diagnose session startup. With a file, `doctor` checks the watched directories and reports the latest event for the file's current modification time if one exists. It returns immediately. A compile failure returns exit **1** with `event.diagnostics`. An unwatched file or unavailable session returns exit **2**. Use `wait` when you need to block until the save succeeds or fails.
