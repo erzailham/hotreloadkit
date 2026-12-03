@@ -123,17 +123,32 @@ index 8620c64..1ee9b1a 100644
  
      func inject(source: String) {
 diff --git a/Sources/InjectionLite/InjectionLite.swift b/Sources/InjectionLite/InjectionLite.swift
-index 937b41d..ab32a32 100644
 --- a/Sources/InjectionLite/InjectionLite.swift
 +++ b/Sources/InjectionLite/InjectionLite.swift
-@@ -26,6 +26,7 @@ open class InjectionLite: InjectionBase {
-         if let dylib = recompiler.recompile(source: source, dylink: true),
+@@ -22,12 +22,20 @@
+     override func inject(source: String) {
+         _ = Self.cacheLock
+         os_unfair_lock_lock(&Self.cacheLock)
+-        let usingCached = recompiler.longTermCache[source] != nil
+-        if let dylib = recompiler.recompile(source: source, dylink: true),
++        #if arch(arm64)
++        let architecture = "arm64"
++        #else
++        let architecture = "x86_64"
++        #endif
++        let platformFilter = "' -target \(architecture)-apple-ios[^ ]*-simulator '"
++        let cacheKey = source + platformFilter
++        let usingCached = recompiler.longTermCache[cacheKey] != nil
++        if let dylib = recompiler.recompile(source: source, platformFilter: platformFilter, dylink: true),
             let (image, classes) = reloader.loadAndPatch(in: dylib) {
              reloader.sweeper.sweepAndRunTests(image: image, classes: classes)
 +            HotReloadSession.current?.complete()
          } else if usingCached { // Try again once, after reparsing logs.
-             recompiler.writeToCache(removing: source)
+-            recompiler.writeToCache(removing: source)
++            recompiler.writeToCache(removing: cacheKey)
              os_unfair_lock_unlock(&Self.cacheLock)
+             return inject(source: source)
+         }
 diff --git a/Sources/InjectionLite/LogParser.swift b/Sources/InjectionLite/LogParser.swift
 index 240e4f5..7d88622 100644
 --- a/Sources/InjectionLite/LogParser.swift
