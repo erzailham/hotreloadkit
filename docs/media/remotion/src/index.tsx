@@ -10,7 +10,6 @@ import {
   spring,
   staticFile,
   useCurrentFrame,
-  useVideoConfig,
 } from "remotion";
 import logo from "../../hotreloadkit-logo.png";
 
@@ -23,8 +22,10 @@ const typingFrames = 84;
 const typingRate = 2.25;
 const normalStart = typingStart + typingFrames * typingRate;
 const saveCue = typingFrames + 11;
-const reloadAt = typingFrames + 269 - normalStart;
+const recordedReloadFrame = 269;
+const reloadAt = typingFrames + recordedReloadFrame - normalStart;
 const duration = 210;
+const springConfig = {damping: 25, stiffness: 165};
 
 const ink = "#171B37";
 const indigo = "#4049A6";
@@ -58,14 +59,14 @@ function RecordingCrop({crop, width}: {crop: Crop; width: number}) {
 
 function HotReloadKitXcode() {
   const frame = useCurrentFrame();
-  const {fps} = useVideoConfig();
-  const enter = spring({frame, fps, config: {damping: 25, stiffness: 165}});
-  const reload = spring({frame: frame - reloadAt, fps, config: {damping: 25, stiffness: 165}});
+  const reloaded = frame >= reloadAt;
+  const enter = spring({frame, fps, config: springConfig});
+  const reload = spring({frame: frame - reloadAt, fps, config: springConfig});
   const savePulse = interpolate(frame, [saveCue, saveCue + 5, saveCue + 17], [0, 1, 0], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
   });
-  const active = frame >= reloadAt ? 2 : frame >= saveCue ? 1 : 0;
+  const activeStep = reloaded ? 2 : frame >= saveCue ? 1 : 0;
 
   return (
     <AbsoluteFill style={{background: "#EDF2F8", color: ink, fontFamily: "-apple-system, BlinkMacSystemFont, sans-serif"}}>
@@ -84,8 +85,8 @@ function HotReloadKitXcode() {
               fontWeight: 650,
               padding: "12px 19px",
               borderRadius: 10,
-              color: index === active ? "#fff" : ink,
-              background: index === active ? indigo : "#DEE7F3",
+              color: index === activeStep ? "#fff" : ink,
+              background: index === activeStep ? indigo : "#DEE7F3",
               transform: `scale(${index === 1 ? 1 + savePulse * 0.055 : 1})`,
             }}>{step}</span>
           ))}
@@ -115,7 +116,7 @@ function HotReloadKitXcode() {
         <div style={{
           marginTop: 27,
           background: "#FAFAFA",
-          border: `3px solid ${frame >= reloadAt ? indigo : "#D6E0EF"}`,
+          border: `3px solid ${reloaded ? indigo : "#D6E0EF"}`,
           borderRadius: 17,
           display: "flex",
           alignItems: "center",
@@ -124,7 +125,7 @@ function HotReloadKitXcode() {
           padding: "0 22px",
         }}>
           <div style={{color: indigo, fontWeight: 700, fontSize: 20, minWidth: 175}}>Simulator output</div>
-          <div style={{transform: `translateX(${(1 - reload) * (frame >= reloadAt ? 8 : 0)}px)`}}>
+          <div style={{transform: `translateX(${reloaded ? (1 - reload) * 8 : 0}px)`}}>
             <RecordingCrop crop={{x: 1237, y: 889, width: 697, height: 76}} width={820} />
           </div>
         </div>
@@ -135,7 +136,7 @@ function HotReloadKitXcode() {
           borderRadius: 39,
           overflow: "hidden",
           background: "#202124",
-          border: `3px solid ${frame >= reloadAt ? indigo : blue}`,
+          border: `3px solid ${reloaded ? indigo : blue}`,
           boxShadow: "0 20px 55px #25294a28",
           transform: `translateY(${(1 - enter) * 16}px)`,
         }}>
