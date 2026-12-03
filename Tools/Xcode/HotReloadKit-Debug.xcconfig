@@ -1,0 +1,7 @@
+HOTRELOADKIT_ENABLED[sdk=iphonesimulator*] = YES
+OTHER_LDFLAGS[sdk=iphonesimulator*] = $(inherited) -Xlinker -interposable
+EMIT_FRONTEND_COMMAND_LINES[sdk=iphonesimulator*] = YES
+ENABLE_DEBUG_DYLIB[sdk=iphonesimulator*] = NO
+COMPILATION_CACHE_ENABLE_CACHING[sdk=iphonesimulator*] = NO
+SWIFT_ENABLE_BATCH_MODE[sdk=iphonesimulator*] = NO
+ENABLE_USER_SCRIPT_SANDBOXING[sdk=iphonesimulator*] = NO

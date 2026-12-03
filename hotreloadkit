@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+import argparse
+import fcntl
+import hashlib
+import json
+import math
+import os
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+ENGINE = Path(__file__).resolve().parent / "Tools" / "InjectionLite"
+RELEASE = "3.0.3"
+REVISION = "a74f69ece85789c565760a8fca2d6eb8bea57eda"
+REPOSITORY = "https://github.com/johnno1962/InjectionLite.git"
+
+
+def output(*command):
+    return subprocess.check_output(command, text=True).strip()
+
+
+def under(root, path):
+    resolved = (root / path).resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError(f"Path must be inside this Git worktree: {resolved}")
+    return resolved
+
+
+def build(command, log, cwd, env=None):
+    print(f"Building. Log: {log}", flush=True)
+    with log.open("w") as stream:
+        result = subprocess.run(command, cwd=cwd, env=env, stdout=stream, stderr=subprocess.STDOUT)
+    if result.returncode:
+        raise ValueError(f"Build failed. See {log}")
+
+
+def build_engine(directory, env=None):
+    patch = ENGINE / "injection-lite.patch"
+    shim = ENGINE / "HotReloadSession.swift"
+    pins = ENGINE / "Package.resolved"
+    fingerprint = hashlib.sha256(patch.read_bytes() + shim.read_bytes() + pins.read_bytes()).hexdigest()[:12]
+    engine = directory / f"InjectionLite-{RELEASE}-{fingerprint}"
+    if not engine.exists():
+        with tempfile.TemporaryDirectory(dir=directory) as scratch:
+            checkout = Path(scratch) / "upstream"
+            subprocess.run(
+                ["git", "-c", "advice.detachedHead=false", "clone", "--quiet", "--depth", "1",
+                 "--branch", RELEASE, REPOSITORY, checkout], check=True,
+            )
+            if output("git", "-C", checkout, "rev-parse", "HEAD") != REVISION:
+                raise ValueError(f"InjectionLite tag {RELEASE} does not match the pinned commit.")
+            subprocess.run(["git", "-C", checkout, "apply", patch], check=True)
+            (checkout / "Sources/InjectionLite/HotReloadSession.swift").write_bytes(shim.read_bytes())
+            (checkout / "Package.resolved").write_bytes(pins.read_bytes())
+            checkout.rename(engine)
+    derived = directory / "EngineDerivedData"
+    dylib = derived / "Build/Products/Debug-iphonesimulator/PackageFrameworks/InjectionLite.framework/InjectionLite"
+    build(
+        ["xcodebuild", "-scheme", "InjectionLite", "-configuration", "Debug",
+         "-destination", "generic/platform=iOS Simulator", "-derivedDataPath", derived,
+         "-onlyUsePackageVersionsFromResolvedFile", f"ARCHS={os.uname().machine}", "ONLY_ACTIVE_ARCH=NO", "build"],
+        directory / "engine.log", engine, env=env,
+    )
+    if not dylib.is_file():
+        raise ValueError(f"Build produced no InjectionLite dylib. See {directory / 'engine.log'}")
+    return dylib
+
+
+def events(log, seconds):
+    deadline = time.monotonic() + seconds
+    with log.open() as stream:
+        while True:
+            offset = stream.tell()
+            line = stream.readline()
+            if line.endswith("\n"):
+                yield json.loads(line)
+            else:
+                stream.seek(offset)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                time.sleep(min(0.05, remaining))
+
+
+def await_stage(log, stage):
+    for event in events(log, 15):
+        if event["stage"] == stage:
+            return event
+    raise ValueError(f"Timed out waiting for {stage}. Check the app's simulator log and {log}.")
+
+
+def process_identity(pid):
+    if type(pid) is not int or pid <= 0:
+        raise ValueError("Invalid hot-reload app PID.")
+    result = subprocess.run(
+        ["/bin/ps", "-ww", "-p", str(pid), "-o", "lstart=", "-o", "comm="],
+        env=os.environ | {"LC_ALL": "C"}, capture_output=True, text=True,
+    )
+    if result.returncode == 1 and not result.stderr:
+        return None
+    result.check_returncode()
+    return result.stdout.strip()
+
+
+def prepare_xcode(args, root, state):
+    sources = [under(root, source) for source in args.source]
+    if not all(source.is_dir() for source in sources):
+        raise ValueError("Each watched source root must be a directory in the Git worktree.")
+
+    # The nested engine build must select its own SDK and output paths.
+    names = ("PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "DEVELOPER_DIR", "TOOLCHAINS")
+    env = {name: os.environ[name] for name in names if name in os.environ}
+    engine = build_engine(state, env=env)
+    digest = hashlib.sha256(engine.read_bytes()).hexdigest()[:16]
+    dylib = state / f"InjectionLite-{digest}.dylib"
+    if not dylib.is_file():
+        with tempfile.TemporaryDirectory(dir=state) as scratch:
+            copy = Path(scratch) / "InjectionLite.dylib"
+            shutil.copyfile(engine, copy)
+            subprocess.run(["codesign", "--force", "--sign", "-", copy], check=True)
+            copy.rename(dylib)
+
+    resources = Path(os.environ["TARGET_BUILD_DIR"]) / os.environ["UNLOCALIZED_RESOURCES_FOLDER_PATH"]
+    resources.mkdir(parents=True, exist_ok=True)
+    config = resources / "HotReloadKit.json"
+    pending = config.with_suffix(".tmp")
+    pending.write_text(json.dumps({
+        "engine": str(dylib),
+        "root": str(root),
+        "state": str(state),
+        "sourceRoots": [str(source) for source in sources],
+        "buildLogs": str(Path(os.environ["BUILD_DIR"]).parent.parent / "Logs" / "Build"),
+    }) + "\n")
+    pending.replace(config)
+
+
+def launch(args, root, state):
+    if not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", args.simulator):
+        raise ValueError("Pass a booted iOS Simulator UUID.")
+    devices = json.loads(output("xcrun", "simctl", "list", "devices", "booted", "--json"))["devices"]
+    if not any(device["udid"] == args.simulator.upper() for runtime, entries in devices.items()
+               if ".iOS-" in runtime for device in entries):
+        raise ValueError(f"Boot iOS Simulator {args.simulator} first.")
+    project = under(root, args.project)
+    sources = [under(root, source) for source in args.source]
+    if not all(source.is_dir() and source != root for source in sources):
+        raise ValueError("Each source root must be a directory inside the worktree.")
+    if not args.product.endswith(".app") or Path(args.product).name != args.product:
+        raise ValueError("Pass an app product name such as Example.app.")
+
+    dylib = build_engine(state)
+    session = Path(tempfile.mkdtemp(prefix="session-", dir=state))
+    derived = state / "AppDerivedData" / args.simulator.upper()
+    command = [
+        "xcodebuild", "-project", project, "-scheme", args.scheme, "-configuration", "Debug",
+        "-destination", f"platform=iOS Simulator,id={args.simulator}", "-derivedDataPath", derived,
+        "-resultBundlePath", session / "Build.xcresult",
+        "OTHER_LDFLAGS=$(inherited) -Xlinker -interposable",
+        "OTHER_SWIFT_FLAGS=$(inherited) -D SWIFT_HOT_RELOAD",
+        "EMIT_FRONTEND_COMMAND_LINES=YES", "COMPILATION_CACHE_ENABLE_CACHING=NO",
+        "ENABLE_DEBUG_DYLIB=NO", "SWIFT_ENABLE_BATCH_MODE=NO", "HOTRELOADKIT_SKIP_XCODE_PREPARE=YES", "build",
+    ]
+    build(command, session / "build.log", project.parent)
+    app = derived / "Build/Products/Debug-iphonesimulator" / args.product
+    with (app / "Info.plist").open("rb") as stream:
+        bundle_id = plistlib.load(stream)["CFBundleIdentifier"]
+    activity_logs = list((derived / "Logs/Build").glob("*.xcactivitylog"))
+    if not activity_logs:
+        raise ValueError(f"Xcode wrote no activity log. See {session / 'build.log'}")
+    activity_log = max(activity_logs, key=lambda path: path.stat().st_mtime_ns)
+    print(f"App: {app}\nEngine: {dylib}\nResult: {session / 'Build.xcresult'}", flush=True)
+    if args.build_only:
+        return
+
+    log = session / "events.jsonl"
+    log.touch()
+    warmup = session / "warmup"
+    warmup.touch()
+    # Install the worktree's app, then use a separate copy so builds cannot replace a loaded dylib.
+    session_dylib = session / "libInjectionLite.dylib"
+    shutil.copyfile(dylib, session_dylib)
+    subprocess.run(["codesign", "--force", "--sign", "-", session_dylib], check=True)
+    subprocess.run(["xcrun", "simctl", "install", args.simulator, app], check=True)
+    env = os.environ | {
+        "SIMCTL_CHILD_DYLD_INSERT_LIBRARIES": str(session_dylib),
+        "SIMCTL_CHILD_SWIFT_HOT_RELOAD_ROOT": str(root),
+        "SIMCTL_CHILD_SWIFT_HOT_RELOAD_SOURCES": json.dumps([str(path) for path in sources]),
+        "SIMCTL_CHILD_SWIFT_HOT_RELOAD_ACTIVITY_LOG": str(activity_log),
+        "SIMCTL_CHILD_SWIFT_HOT_RELOAD_LOG": str(log),
+        "SIMCTL_CHILD_SWIFT_HOT_RELOAD_WARMUP": str(warmup),
+    }
+    subprocess.run(
+        ["xcrun", "simctl", "launch", "--terminate-running-process", args.simulator, bundle_id],
+        env=env, check=True,
+    )
+    await_stage(log, "watching")
+    warmup.write_text("ready\n")
+    warmup.touch()
+    pid = await_stage(log, "ready").get("pid")
+    identity = process_identity(pid)
+    if not identity:
+        raise ValueError(f"The app exited before hot reload was ready. Events: {log}")
+    metadata = {
+        "simulator_udid": args.simulator.upper(),
+        "bundle_id": bundle_id,
+        "pid": pid,
+        "process_identity": identity,
+        "source_roots": [str(source) for source in sources],
+    }
+    (session / "session.json").write_text(json.dumps(metadata) + "\n")
+    pointer = state / "current.tmp"
+    pointer.write_text(session.name + "\n")
+    pointer.replace(state / "current")
+    print(f"Ready. Reload events: {log}")
+
+
+def current_session(state):
+    try:
+        name = (state / "current").read_text().strip()
+    except FileNotFoundError:
+        return None
+    session = state / name
+    if not name or Path(name).name != name or name in (".", "..") or session.is_symlink():
+        raise ValueError(f"Invalid hot-reload session pointer in {state}")
+    return session
+
+
+def session_metadata(session):
+    try:
+        with (session / "session.json").open() as stream:
+            return json.load(stream)
+    except FileNotFoundError:
+        return None
+
+
+def is_current_process(metadata):
+    identity = process_identity(metadata["pid"])
+    if not identity:
+        return False
+    if "process_identity" in metadata:
+        return identity == metadata["process_identity"]
+
+    started = time.mktime(time.strptime(identity[:24], "%a %b %d %H:%M:%S %Y"))
+    return identity[24:].strip() == metadata["executable"] and started <= metadata["started_at"]
+
+
+def report(args, status, code, message=None, **fields):
+    if args.json:
+        result = {"schema_version": 1, "status": status, **fields}
+        if message is not None:
+            result["message"] = message
+        print(json.dumps(result))
+    elif status == "reloaded":
+        print(json.dumps(fields["event"]))
+    else:
+        print(message, file=sys.stderr if code else sys.stdout)
+    return code
+
+
+def status(args, state):
+    session = current_session(state)
+    if session is None:
+        return report(args, "no_session", 2, "No hot-reload session for this worktree. Launch it first.")
+
+    log = session / "events.jsonl"
+    metadata = session_metadata(session)
+    if metadata is None:
+        return report(args, "unknown", 2, "Session has no launch metadata. Relaunch to check its status.",
+                      session_id=session.name, event_log=str(log))
+
+    fields = {
+        "session_id": session.name,
+        "event_log": str(log),
+        "simulator_udid": metadata["simulator_udid"],
+        "bundle_id": metadata["bundle_id"],
+        "pid": metadata["pid"],
+        "source_roots": metadata["source_roots"],
+    }
+    if not is_current_process(metadata):
+        return report(args, "stopped", 2, "The hot-reload app process has stopped. Relaunch it.", **fields)
+    if not log.is_file():
+        return report(args, "error", 2, f"Missing hot-reload event log at {log}. Relaunch it.", **fields)
+    if "started_at" in metadata and not any(event["stage"] == "ready" for event in events(log, 0)):
+        return report(args, "starting", 2, "The hot-reload watcher is starting.", **fields)
+
+    return report(args, "ready", 0, f"Ready on {metadata['simulator_udid']}. Reload events: {log}", **fields)
+
+
+def wait(args, root, state):
+    source = under(root, args.file)
+    mtime = source.stat().st_mtime_ns
+    fields = {"source": str(source), "source_mtime_ns": mtime}
+    session = current_session(state)
+    if session is None:
+        return report(args, "no_session", 2, "No hot-reload session for this worktree. Launch it first.",
+                      **fields)
+
+    log = session / "events.jsonl"
+    fields.update(session_id=session.name, event_log=str(log))
+    if args.json:
+        metadata = session_metadata(session)
+        if source.suffix != ".swift" or (
+            metadata is not None
+            and not any(source.is_relative_to(path) for path in metadata["source_roots"])
+        ):
+            return report(args, "unwatched", 2, f"This session does not watch {source}.", **fields)
+
+    for event in events(log, args.timeout):
+        if event.get("source") != str(source) or event["source_mtime_ns"] < mtime:
+            continue
+        if args.json and event["source_mtime_ns"] != mtime:
+            continue
+        if event["stage"] == "reloaded":
+            return report(args, "reloaded", 0, event=event, **fields)
+        if event["stage"] == "failed":
+            return report(args, "failed", 1, event["diagnostics"].rstrip(), event=event, **fields)
+    return report(args, "timeout", 2,
+                  f"Timed out waiting for {source}. Check that the app is running and the file is in a watched "
+                  f"source directory. Relaunch after structural changes. Events: {log}", **fields)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Hot reload for iOS Simulator apps")
+    parser.add_argument("--state-dir", default=".build/hotreloadkit")
+    commands = parser.add_subparsers(dest="action", required=True)
+    start = commands.add_parser("launch", help="Build and launch a Debug app on a booted iOS Simulator")
+    start.add_argument("--project", required=True)
+    start.add_argument("--scheme", required=True)
+    start.add_argument("--product", required=True)
+    start.add_argument("--source", action="append", required=True)
+    start.add_argument("--simulator", required=True)
+    start.add_argument("--build-only", action="store_true")
+    xcode = commands.add_parser("xcode-prepare", help="Prepare hot reload from an Xcode Run Script build phase")
+    xcode.add_argument("--source", action="append", required=True)
+    status_parser = commands.add_parser("status", help="Check the current hot-reload session")
+    status_parser.add_argument("--json", action="store_true", help="Emit one JSON result on stdout")
+    waiter = commands.add_parser("wait", help="Wait for the reload result of a saved Swift file")
+    waiter.add_argument("file", type=lambda value: Path(value).absolute())
+    waiter.add_argument("--timeout", type=float, default=15)
+    waiter.add_argument("--json", action="store_true", help="Emit one JSON result on stdout")
+    args = parser.parse_args()
+
+    if args.action == "xcode-prepare" and (
+        os.environ.get("PLATFORM_NAME") != "iphonesimulator"
+        or os.environ.get("HOTRELOADKIT_ENABLED") != "YES"
+        or os.environ.get("HOTRELOADKIT_SKIP_XCODE_PREPARE") == "YES"
+    ):
+        return 0
+
+    try:
+        root = Path(output("git", "rev-parse", "--show-toplevel")).resolve()
+        state = under(root, args.state_dir)
+        if args.action == "status":
+            return status(args, state)
+        if args.action == "wait":
+            if not math.isfinite(args.timeout) or args.timeout < 0:
+                raise ValueError("Timeout must be a nonnegative number of seconds.")
+            return wait(args, root, state)
+        state.mkdir(parents=True, exist_ok=True)
+        with (state / "launch.lock").open("a") as lock:
+            if args.action == "xcode-prepare":
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                prepare_xcode(args, root, state)
+            else:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                launch(args, root, state)
+        return 0
+    except BlockingIOError:
+        print("A hot-reload launch is already in progress for this worktree.", file=sys.stderr)
+        return 2
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+        if args.action in ("status", "wait"):
+            return report(args, "error", 2, str(error))
+        print(error, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

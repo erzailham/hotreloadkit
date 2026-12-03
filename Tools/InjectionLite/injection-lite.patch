@@ -1,0 +1,162 @@
+diff --git a/Package.swift b/Package.swift
+index 78f32af..f0b76b3 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -5,12 +5,12 @@ import PackageDescription
+ 
+ let package = Package(
+     name: "InjectionLite",
+-    platforms: [.iOS(.v12), .macOS("10.12")],
++    platforms: [.iOS("16.0"), .macOS("10.12")],
+     products: [
+         // Products define the executables and libraries a package produces, and make them visible to other packages.
+         // A self-contained of injection including log parsing and recompiling
+         .library(
+-            name: "InjectionLite",
++            name: "InjectionLite", type: .dynamic,
+             targets: ["InjectionLite"]),
+         // This is the in-memory substrate of injection loading a dynamic
+         // libraray, interposing function pointers, updating class vtables
+diff --git a/Sources/InjectionImpl/Reloader.swift b/Sources/InjectionImpl/Reloader.swift
+index 8eda86c..c4ee8b5 100644
+--- a/Sources/InjectionImpl/Reloader.swift
++++ b/Sources/InjectionImpl/Reloader.swift
+@@ -195,6 +195,7 @@ public struct Reloader {
+             image.entries(withPrefix: "_OBJC_$_CATEGORY_").count == 0 {
+             log("ℹ️ No symbols replaced, have you added -Xlinker -interposable" +
+                 " to your project's Debug configuration \"Other Linker Flags\"?")
++            if getenv("SWIFT_HOT_RELOAD_ROOT") != nil { return nil }
+         }
+ 
+         var symbols = [String: Int]()
+diff --git a/Sources/InjectionLite/FileWatcher.swift b/Sources/InjectionLite/FileWatcher.swift
+index 52c96ca..6fb4999 100644
+--- a/Sources/InjectionLite/FileWatcher.swift
++++ b/Sources/InjectionLite/FileWatcher.swift
+@@ -113,12 +113,8 @@ public class FileWatcher: NSObject {
+ 
+     func filesChanged(changes: NSArray) {
+         #if !INJECTION_III_APP
+-        let eventId = FSEventStreamGetLatestEventId(fileEvents)
+-        if eventId != kFSEventStreamEventIdSinceNow &&
+-            eventsStart == kFSEventStreamEventIdSinceNow {
+-            eventsStart = eventId
+-            FSEventStreamStop(fileEvents)
+-            initStream(max(0, eventsStart-eventsToBackdate))
++        if let session = HotReloadSession.current, !session.isReady {
++            session.receiveWarmup(changes)
+             return
+         }
+         #endif
+@@ -140,20 +136,6 @@ public class FileWatcher: NSObject {
+                 }
+                 continue
+             }
+-            #if !INJECTION_III_APP
+-            if path.hasSuffix(".xcactivitylog") &&
+-                strstr(path, "/Logs/Build/") != nil &&
+-                strstr(path, APP_NAME) == nil {
+-                // New custom DerivedData takes precedence
+-                if (strstr(path, "/Xcode/DerivedData/") == nil ||
+-                    Self.derivedLog == Self.defaultLog ||
+-                    Self.derivedLog?.contains("/Xcode/DerivedData/") != false) {
+-                    print(APP_PREFIX+" Setting derivedLog: "+path)
+-                    Self.derivedLog = path
+-                }
+-            }
+-            if eventId <= eventsStart { continue }
+-            #endif
+ 
+             if Self.INJECTABLE_PATTERN.firstMatch(in: path, range:
+                         NSMakeRange(0, path.utf16.count)) != nil  &&
+diff --git a/Sources/InjectionLite/InjectionBase.swift b/Sources/InjectionLite/InjectionBase.swift
+index 8620c64..1ee9b1a 100644
+--- a/Sources/InjectionLite/InjectionBase.swift
++++ b/Sources/InjectionLite/InjectionBase.swift
+@@ -26,44 +26,11 @@ open class InjectionBase: NSObject {
+     }
+ 
+     func performInjection() {
+-        #if !targetEnvironment(simulator) && !os(macOS)
+-        log(APP_NAME+": can only be used in the simulator or unsandboxed macOS")
+-        #endif
+-        let home = NSHomeDirectory()
+-            .replacingOccurrences(of: #"(/Users/[^/]+).*"#, with: "$1",
+-                                  options: .regularExpression)
+-        var dirs = [home]
+-        if let bazelWorkspace = getenv(BUILD_WORKSPACE_DIRECTORY) {
+-            dirs = [String(cString: bazelWorkspace)]
+-        }
+-        if let extra = getenv(INJECTION_DIRECTORIES) ??
+-                       getenv(INJECTION_PROJECT_ROOT) {
+-            let library = home+"/Library"
+-            dirs = String(cString: extra).components(separatedBy: ",")
+-                .map { $0.replacingOccurrences(of: #"^~"#,
+-                   with: home, options: .regularExpression) } // expand ~ in paths
+-            if FileWatcher.derivedLog == nil &&
+-                dirs.allSatisfy({ $0 != home && !$0.hasPrefix(library) }) {
+-                log("⚠️ \(INJECTION_DIRECTORIES) should contain ~/Library")
+-                dirs.append(library)
+-            }
+-        }
+-
+-        fileWatch(dirs: dirs)
+-    }
+-
+-    func fileWatch(dirs: [String]) {
+-        let isVapor = Reloader.injectionQueue != .main
+-        watcher = FileWatcher(roots: dirs, callback: { filesChanged in
+-            for file in filesChanged where !file.hasSuffix(".lock") {
+-                self.inject(source: file)
+-            }
+-        }, runLoop: isVapor ? CFRunLoopGetCurrent() : nil)
+-        log(APP_NAME+": Watching for source changes under " +
+-            dirs.map { $0+"/..." }.joined(separator: ", "))
+-        if isVapor {
+-            CFRunLoopRun()
++        guard let session = HotReloadSession.current else {
++            log("Swift hot reload was launched without a valid session.")
++            return
+         }
++        session.watch(engine: self)
+     }
+ 
+     func inject(source: String) {
+diff --git a/Sources/InjectionLite/InjectionLite.swift b/Sources/InjectionLite/InjectionLite.swift
+index 937b41d..ab32a32 100644
+--- a/Sources/InjectionLite/InjectionLite.swift
++++ b/Sources/InjectionLite/InjectionLite.swift
+@@ -26,6 +26,7 @@ open class InjectionLite: InjectionBase {
+         if let dylib = recompiler.recompile(source: source, dylink: true),
+            let (image, classes) = reloader.loadAndPatch(in: dylib) {
+             reloader.sweeper.sweepAndRunTests(image: image, classes: classes)
++            HotReloadSession.current?.complete()
+         } else if usingCached { // Try again once, after reparsing logs.
+             recompiler.writeToCache(removing: source)
+             os_unfair_lock_unlock(&Self.cacheLock)
+diff --git a/Sources/InjectionLite/LogParser.swift b/Sources/InjectionLite/LogParser.swift
+index 240e4f5..7d88622 100644
+--- a/Sources/InjectionLite/LogParser.swift
++++ b/Sources/InjectionLite/LogParser.swift
+@@ -20,7 +20,7 @@ struct LogParser: LiteParser {
+     /// "grep" the most recent build log for the command to recompile a file
+     func command(for source: String, platformFilter: String = "",
+                  found: inout (logDir: String, scanner: Popen?)?) -> String? {
+-        guard let logsDir = FileWatcher.derivedLog.flatMap({
++        guard let logsDir = (HotReloadSession.current?.activityLog ?? FileWatcher.derivedLog).flatMap({
+             URL(fileURLWithPath: $0)
+                 .deletingLastPathComponent().path
+                 .replacingOccurrences(of: "$", with: "\\$")
+diff --git a/Sources/InjectionLite/Recompiler.swift b/Sources/InjectionLite/Recompiler.swift
+index aa08f53..317ced3 100644
+--- a/Sources/InjectionLite/Recompiler.swift
++++ b/Sources/InjectionLite/Recompiler.swift
+@@ -169,7 +169,7 @@ public struct Recompiler {
+             log("Processing command: "+finalCommand+"\n")
+             log("Current log: \(FileWatcher.derivedLog ?? "no log")")
+             log("❌ Compilation failed:\n"+errors)
+-            Self.onCompilationEvent?(fileName, "failed", "compilation error")
++            Self.onCompilationEvent?(fileName, "failed", errors)
+             return nil
+         }
+ 
