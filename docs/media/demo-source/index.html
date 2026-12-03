@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>HotReloadKit demo</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    width: 960px;
+    height: 540px;
+    background: #f4efe7;
+    color: #221d19;
+    font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+  main {
+    display: grid;
+    grid-template-columns: 482px 251px;
+    gap: 64px;
+    padding: 60px 0 0 80px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 16px;
+    font-weight: 650;
+  }
+  .brand img { width: 30px; height: 30px; }
+  h1 {
+    margin: 20px 0 27px;
+    font-size: 45px;
+    line-height: 1.03;
+    letter-spacing: -.065em;
+    font-weight: 720;
+  }
+  .editor {
+    background: #242321;
+    color: #f4eee5;
+    border-radius: 12px;
+    overflow: hidden;
+    font: 13px/1.7 ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .tab {
+    display: flex;
+    justify-content: space-between;
+    padding: 12px 16px;
+    border-bottom: 1px solid #47423e;
+    color: #dfd5cc;
+    font-size: 12px;
+  }
+  .code { padding: 12px 0; }
+  .line {
+    display: flex;
+    align-items: center;
+    min-height: 29px;
+    padding: 0 16px;
+    white-space: pre;
+  }
+  .line.changed { background: #254035; }
+  .gap { color: #b6a99f; }
+  .value { color: #ffc59d; }
+  .changed .value { color: #b6efd3; }
+  .result {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    margin-top: 20px;
+    font-size: 15px;
+    font-weight: 600;
+    color: #66574c;
+  }
+  .result::before {
+    content: "";
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #a09287;
+  }
+  .result[data-state="saved"]::before { background: #ad4829; }
+  .result[data-state="reloaded"] { color: #24553f; }
+  .result[data-state="reloaded"]::before { background: #337a5b; }
+  figure { margin: 12px 0 0; }
+  .simulator {
+    position: relative;
+    width: 251px;
+    aspect-ratio: 932 / 1356;
+    border-radius: 25px;
+    overflow: hidden;
+    background: white;
+    border: 1px solid #d7cec5;
+  }
+  .simulator img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+  figcaption {
+    margin-top: 13px;
+    text-align: center;
+    font-size: 13px;
+    color: #66574c;
+  }
+</style>
+<main>
+  <section>
+    <div class="brand"><img src="../hotreloadkit-logo.png" alt="">HotReloadKit</div>
+    <h1>Save Swift.<br>See it in Simulator.</h1>
+    <div class="editor">
+      <div class="tab"><span>ContentView.swift</span><span id="edit-state"></span></div>
+      <div class="code">
+        <div class="line" id="title-line">Text(<span id="title-value" class="value"></span>)</div>
+        <div class="line gap">⋯</div>
+        <div class="line" id="color-line">Color(<span id="color-value" class="value"></span>)</div>
+      </div>
+    </div>
+    <div class="result" id="result" data-state="idle"></div>
+  </section>
+  <figure>
+    <div class="simulator">
+      <img src="before.png" alt="Simulator before the edit">
+      <img id="after" src="after.png" alt="Simulator after hot reload" hidden>
+    </div>
+    <figcaption>iOS Simulator · same app session</figcaption>
+  </figure>
+</main>
+<script>
+  const title = document.querySelector("#title-value");
+  const color = document.querySelector("#color-value");
+  const editState = document.querySelector("#edit-state");
+  const result = document.querySelector("#result");
+  const after = document.querySelector("#after");
+  const changedLines = [document.querySelector("#title-line"), document.querySelector("#color-line")];
+
+  // The engine's reported duration for the edit shown in the Simulator captures.
+  const reloadDurationMs = 638;
+  const editAt = 0.8;
+  const saveAt = 1.65;
+  const reloadAt = saveAt + reloadDurationMs / 1000;
+  window.DURATION = 6;
+
+  window.render = (time) => {
+    const edited = time >= editAt;
+    const saved = time >= saveAt;
+    const reloaded = time >= reloadAt;
+    title.textContent = edited ? '"Deep work"' : '"Focus mode"';
+    color.textContent = edited ? "red: 0.78, green: 0.92, blue: 0.86" : "red: 1, green: 0.88, blue: 0.78";
+    changedLines.forEach((line) => line.classList.toggle("changed", edited));
+    editState.textContent = saved ? "Saved" : edited ? "Edited" : "Swift";
+    result.dataset.state = reloaded ? "reloaded" : saved ? "saved" : "idle";
+    result.textContent = reloaded ? `Reloaded in ${reloadDurationMs} ms` : saved ? "Recompiling…" : "Waiting for save";
+    after.hidden = !reloaded;
+  };
+
+  window.render(0);
+</script>
+</html>

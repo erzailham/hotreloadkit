@@ -1,0 +1,14 @@
+{
+  "name": "hotreloadkit-xcode-demo",
+  "private": true,
+  "scripts": {
+    "studio": "remotion studio src/index.tsx",
+    "render": "remotion render src/index.tsx HotReloadKitXcode ../hotreloadkit-xcode.mp4"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.548",
+    "react": "19.2.9",
+    "react-dom": "19.2.9",
+    "remotion": "4.0.548"
+  }
+}
