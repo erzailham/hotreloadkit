@@ -127,3 +127,38 @@ class AgentCLITests(unittest.TestCase):
         self.json_result(2, "unwatched", "wait", str(unwatched), "--timeout", "0")
         self.json_result(2, "error", "wait", "Missing.swift")
         self.json_result(2, "error", "wait", str(self.source), "--timeout", "nan")
+
+    def test_selectors_keep_diagnostics_on_the_intended_app(self):
+        self.create_session()
+        metadata = self.metadata()
+        self.write_metadata(metadata)
+        event = {
+            "source": str(self.source),
+            "source_mtime_ns": self.source.stat().st_mtime_ns,
+            "stage": "failed",
+            "diagnostics": "Expected a Swift expression.",
+        }
+        self.write_events(event)
+
+        other = self.state / "session-other"
+        other.mkdir()
+        (other / "session.json").write_text(json.dumps(metadata | {
+            "bundle_id": "dev.hotreloadkit.Other",
+            "simulator_udid": "00000000-0000-0000-0000-000000000002",
+        }))
+        (other / "events.jsonl").touch()
+        (self.state / "current").write_text(other.name)
+
+        selectors = ("--bundle-id", metadata["bundle_id"], "--simulator", metadata["simulator_udid"])
+        self.assertEqual(self.json_result(0, "ready", "status")["session_id"], other.name)
+        ready = self.json_result(0, "ready", "status", *selectors)
+        self.assertEqual(ready["session_id"], self.session.name)
+        failure = self.json_result(1, "failed", "doctor", str(self.source), *selectors)
+        self.assertEqual(failure["event"], event)
+        matched = self.json_result(1, "failed", "wait", str(self.source), "--session", self.session.name)
+        self.assertEqual(matched["session_id"], self.session.name)
+        self.json_result(2, "no_session", "status", "--session", "../outside")
+
+        unwatched = self.root / "Other.swift"
+        unwatched.touch()
+        self.json_result(2, "unwatched", "doctor", str(unwatched), *selectors)

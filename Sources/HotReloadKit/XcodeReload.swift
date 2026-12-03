@@ -13,7 +13,7 @@ enum XcodeReload {
             let config = try JSONDecoder().decode(Configuration.self, from: Data(contentsOf: url))
             try startSession(config)
         } catch {
-            NSLog("HotReloadKit: %@", error.localizedDescription)
+            NSLog("HotReloadKit could not start: %@", error.localizedDescription)
         }
     }()
 
@@ -32,6 +32,12 @@ enum XcodeReload {
         let source_roots: [String]
         let executable: String
         let started_at: TimeInterval
+    }
+
+    private struct EngineLoadError: LocalizedError {
+        let detail: String
+
+        var errorDescription: String? { "Could not load the reload engine. \(detail)" }
     }
 
     static func start() {
@@ -53,7 +59,8 @@ enum XcodeReload {
             executable: Bundle.main.executableURL?.path ?? "",
             started_at: Date().timeIntervalSince1970
         )
-        try JSONEncoder().encode(metadata).write(to: session.appendingPathComponent("session.json"))
+        try JSONEncoder().encode(metadata)
+            .write(to: session.appendingPathComponent("session.json"), options: .atomic)
 
         let sources = String(decoding: try JSONEncoder().encode(config.sourceRoots), as: UTF8.self)
         setenv("SWIFT_HOT_RELOAD_ROOT", config.root, 1)
@@ -63,8 +70,7 @@ enum XcodeReload {
 
         guard dlopen(config.engine, RTLD_NOW | RTLD_GLOBAL) != nil else {
             let detail = dlerror().map { String(cString: $0) } ?? config.engine
-            NSLog("HotReloadKit could not load the engine: %@", detail)
-            return
+            throw EngineLoadError(detail: detail)
         }
 
         try Data((session.lastPathComponent + "\n").utf8)

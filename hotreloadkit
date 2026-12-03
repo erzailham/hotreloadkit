@@ -7,6 +7,7 @@ import math
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -19,6 +20,7 @@ ENGINE = Path(__file__).resolve().parent / "Tools" / "InjectionLite"
 RELEASE = "3.0.3"
 REVISION = "a74f69ece85789c565760a8fca2d6eb8bea57eda"
 REPOSITORY = "https://github.com/johnno1962/InjectionLite.git"
+CHECKOUT = ENGINE.parents[1]
 
 
 def output(*command):
@@ -140,6 +142,78 @@ def prepare_xcode(args, root, state):
     pending.replace(config)
 
 
+def setup(args, root, state):
+    project = under(root, args.project)
+    if project.suffix != ".xcodeproj" or not (project / "project.pbxproj").is_file():
+        raise ValueError(f"Choose an .xcodeproj in this worktree: {project}")
+    from_xcode = args.action == "xcode-install"
+    sources = list(dict.fromkeys(under(root, source) for source in args.source))
+    if from_xcode and not sources:
+        inferred = under(root, project.parent / args.target)
+        if not inferred.is_dir():
+            raise ValueError("Set --source to the Swift source folder in the Xcode command's arguments.")
+        sources.append(inferred)
+    if not all(source.is_dir() for source in sources):
+        raise ValueError("Each watched source root must be a directory in the Git worktree.")
+
+    def from_srcroot(path):
+        return '"$SRCROOT"/' + shlex.quote(os.path.relpath(path, project.parent))
+
+    support = project / "HotReloadKit" / "Support" if from_xcode else CHECKOUT
+    command = ["exec", from_srcroot(support / "hotreloadkit"), "--state-dir", from_srcroot(state),
+               "xcode-prepare"]
+    for source in sources:
+        command += ["--source", from_srcroot(source)]
+    script = '[ "$HOTRELOADKIT_ENABLED" = YES ] || exit 0\ncd "$SRCROOT" || exit 1\n'
+    script += " ".join(command) + "\n"
+    command = ["ruby", CHECKOUT / "Tools/Xcode/setup.rb", project, args.target, support, script]
+    if from_xcode:
+        return install_from_xcode(args, command, support)
+    if not args.apply:
+        return subprocess.run([*command, "preview"]).returncode
+
+    lock_dir = under(root, ".build/hotreloadkit")
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    with (lock_dir / "setup.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return subprocess.run([*command, "apply"]).returncode
+
+
+def install_from_xcode(args, command, support):
+    cache = args.tool_cache.resolve()
+    cache.mkdir(parents=True, exist_ok=True)
+    env = os.environ | {
+        "GEM_HOME": str(cache),
+        "GEM_PATH": str(cache),
+        "GEM_SPEC_CACHE": str(cache / "spec-cache"),
+        "TMPDIR": str(cache),
+    }
+    with (cache / "setup.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not (cache / "specifications/xcodeproj-1.28.1.gemspec").is_file():
+            subprocess.run(
+                ["/usr/bin/gem", "install", "--norc", "--no-document",
+                 "--install-dir", cache, "xcodeproj", "--version", "1.28.1"],
+                env=env, check=True,
+            )
+        command[0] = "/usr/bin/ruby"
+        subprocess.run([*command, "check"], env=env, check=True)
+        files = [
+            "hotreloadkit", "Tools/Xcode/HotReloadKit-Debug.xcconfig",
+            "Tools/InjectionLite/injection-lite.patch", "Tools/InjectionLite/HotReloadSession.swift",
+            "Tools/InjectionLite/Package.resolved", "Tools/InjectionLite/LICENSE.InjectionLite",
+        ]
+        for relative in files:
+            destination = support / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=destination.parent) as scratch:
+                pending = Path(scratch) / destination.name
+                shutil.copyfile(CHECKOUT / relative, pending)
+                pending.chmod(0o755 if relative == "hotreloadkit" else 0o644)
+                pending.replace(destination)
+        return subprocess.run([*command, "xcode"], env=env).returncode
+
+
 def launch(args, root, state):
     if not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", args.simulator):
         raise ValueError("Pass a booted iOS Simulator UUID.")
@@ -162,7 +236,6 @@ def launch(args, root, state):
         "-destination", f"platform=iOS Simulator,id={args.simulator}", "-derivedDataPath", derived,
         "-resultBundlePath", session / "Build.xcresult",
         "OTHER_LDFLAGS=$(inherited) -Xlinker -interposable",
-        "OTHER_SWIFT_FLAGS=$(inherited) -D SWIFT_HOT_RELOAD",
         "EMIT_FRONTEND_COMMAND_LINES=YES", "COMPILATION_CACHE_ENABLE_CACHING=NO",
         "ENABLE_DEBUG_DYLIB=NO", "SWIFT_ENABLE_BATCH_MODE=NO", "HOTRELOADKIT_SKIP_XCODE_PREPARE=YES", "build",
     ]
@@ -213,14 +286,35 @@ def launch(args, root, state):
         "process_identity": identity,
         "source_roots": [str(source) for source in sources],
     }
-    (session / "session.json").write_text(json.dumps(metadata) + "\n")
+    pending_metadata = session / "session.tmp"
+    pending_metadata.write_text(json.dumps(metadata) + "\n")
+    pending_metadata.replace(session / "session.json")
     pointer = state / "current.tmp"
     pointer.write_text(session.name + "\n")
     pointer.replace(state / "current")
     print(f"Ready. Reload events: {log}")
 
 
-def current_session(state):
+def current_session(state, args):
+    if args.session or args.bundle_id or args.simulator:
+        matches = []
+        for session in state.glob("session-*"):
+            if session.is_symlink() or (args.session and session.name != args.session):
+                continue
+            metadata = session_metadata(session)
+            if metadata is None:
+                continue
+            if args.bundle_id and metadata["bundle_id"] != args.bundle_id:
+                continue
+            if args.simulator and metadata["simulator_udid"].upper() != args.simulator.upper():
+                continue
+            matches.append((
+                is_current_process(metadata),
+                (session / "session.json").stat().st_mtime_ns,
+                session,
+            ))
+        return max(matches)[2] if matches else None
+
     try:
         name = (state / "current").read_text().strip()
     except FileNotFoundError:
@@ -252,10 +346,10 @@ def is_current_process(metadata):
 
 def report(args, status, code, message=None, **fields):
     if args.json:
-        result = {"schema_version": 1, "status": status, **fields}
+        response = {"schema_version": 1, "status": status, **fields}
         if message is not None:
-            result["message"] = message
-        print(json.dumps(result))
+            response["message"] = message
+        print(json.dumps(response))
     elif status == "reloaded":
         print(json.dumps(fields["event"]))
     else:
@@ -263,16 +357,17 @@ def report(args, status, code, message=None, **fields):
     return code
 
 
-def status(args, state):
-    session = current_session(state)
+def session_status(args, state):
+    session = current_session(state, args)
     if session is None:
-        return report(args, "no_session", 2, "No hot-reload session for this worktree. Launch it first.")
+        return "no_session", "No matching hot-reload session. Run the configured Debug app on an iOS Simulator.", {}
 
     log = session / "events.jsonl"
     metadata = session_metadata(session)
     if metadata is None:
-        return report(args, "unknown", 2, "Session has no launch metadata. Relaunch to check its status.",
-                      session_id=session.name, event_log=str(log))
+        return "unknown", "Session has no launch metadata. Relaunch to check its status.", {
+            "session_id": session.name, "event_log": str(log),
+        }
 
     fields = {
         "session_id": session.name,
@@ -283,20 +378,57 @@ def status(args, state):
         "source_roots": metadata["source_roots"],
     }
     if not is_current_process(metadata):
-        return report(args, "stopped", 2, "The hot-reload app process has stopped. Relaunch it.", **fields)
+        return "stopped", "The hot-reload app process has stopped. Relaunch it.", fields
     if not log.is_file():
-        return report(args, "error", 2, f"Missing hot-reload event log at {log}. Relaunch it.", **fields)
+        return "error", f"Missing hot-reload event log at {log}. Relaunch it.", fields
     if "started_at" in metadata and not any(event["stage"] == "ready" for event in events(log, 0)):
-        return report(args, "starting", 2, "The hot-reload watcher is starting.", **fields)
+        return "starting", "The hot-reload watcher is starting.", fields
 
-    return report(args, "ready", 0, f"Ready on {metadata['simulator_udid']}. Reload events: {log}", **fields)
+    return "ready", f"Ready on {metadata['simulator_udid']}. Reload events: {log}", fields
+
+
+def is_watched(source, metadata):
+    return source.suffix == ".swift" and (
+        metadata is None or any(source.is_relative_to(path) for path in metadata["source_roots"])
+    )
+
+
+def doctor(args, root, message, fields):
+    if args.file is None:
+        return report(args, "ready", 0, message, **fields)
+
+    source = under(root, args.file)
+    if not source.is_file():
+        return report(args, "error", 2, f"Swift file does not exist: {source}", **fields)
+    if not is_watched(source, fields):
+        return report(args, "unwatched", 2,
+                      f"{source} is outside the watched Swift files. Check the target and its --source directories.",
+                      **fields)
+
+    mtime = source.stat().st_mtime_ns
+    latest = None
+    for event in events(Path(fields["event_log"]), 0):
+        if event.get("source") == str(source) and event.get("source_mtime_ns") == mtime:
+            latest = event
+    fields.update(source=str(source), source_mtime_ns=mtime)
+    if latest:
+        fields["event"] = latest
+        if latest["stage"] == "failed":
+            return report(args, "failed", 1, latest["diagnostics"].rstrip(), **fields)
+        if latest["stage"] == "reloaded":
+            message = f"Engine applied the current save of {source.name}. Check the Simulator for the visible result."
+        else:
+            message = f"Reload is in progress for {source.name}. Use wait to get the result."
+    else:
+        message = f"{source.name} is watched. Save a method or view body edit, then run wait."
+    return report(args, "ready", 0, message, **fields)
 
 
 def wait(args, root, state):
     source = under(root, args.file)
     mtime = source.stat().st_mtime_ns
     fields = {"source": str(source), "source_mtime_ns": mtime}
-    session = current_session(state)
+    session = current_session(state, args)
     if session is None:
         return report(args, "no_session", 2, "No hot-reload session for this worktree. Launch it first.",
                       **fields)
@@ -304,17 +436,14 @@ def wait(args, root, state):
     log = session / "events.jsonl"
     fields.update(session_id=session.name, event_log=str(log))
     if args.json:
-        metadata = session_metadata(session)
-        if source.suffix != ".swift" or (
-            metadata is not None
-            and not any(source.is_relative_to(path) for path in metadata["source_roots"])
-        ):
+        if not is_watched(source, session_metadata(session)):
             return report(args, "unwatched", 2, f"This session does not watch {source}.", **fields)
 
     for event in events(log, args.timeout):
-        if event.get("source") != str(source) or event["source_mtime_ns"] < mtime:
+        if event.get("source") != fields["source"]:
             continue
-        if args.json and event["source_mtime_ns"] != mtime:
+        event_mtime = event["source_mtime_ns"]
+        if event_mtime < mtime or (args.json and event_mtime > mtime):
             continue
         if event["stage"] == "reloaded":
             return report(args, "reloaded", 0, event=event, **fields)
@@ -338,12 +467,27 @@ def main():
     start.add_argument("--build-only", action="store_true")
     xcode = commands.add_parser("xcode-prepare", help="Prepare hot reload from an Xcode Run Script build phase")
     xcode.add_argument("--source", action="append", required=True)
+    installer = commands.add_parser("setup", help="Preview or install hot reload in an Xcode app target")
+    installer.add_argument("--project", required=True, type=lambda value: Path(value).absolute())
+    installer.add_argument("--target", required=True)
+    installer.add_argument("--source", required=True, action="append", type=lambda value: Path(value).absolute())
+    installer.add_argument("--apply", action="store_true", help="Write the previewed Xcode configuration")
+    plugin = commands.add_parser("xcode-install", help="Configure a target that already links the package")
+    plugin.add_argument("--project", required=True, type=lambda value: Path(value).absolute())
+    plugin.add_argument("--target", required=True)
+    plugin.add_argument("--source", action="append", default=[], type=lambda value: Path(value).absolute())
+    plugin.add_argument("--tool-cache", required=True, type=Path)
     status_parser = commands.add_parser("status", help="Check the current hot-reload session")
-    status_parser.add_argument("--json", action="store_true", help="Emit one JSON result on stdout")
+    diagnostics = commands.add_parser("doctor", help="Diagnose the running session or a Swift file")
+    diagnostics.add_argument("file", nargs="?", type=lambda value: Path(value).absolute())
     waiter = commands.add_parser("wait", help="Wait for the reload result of a saved Swift file")
     waiter.add_argument("file", type=lambda value: Path(value).absolute())
     waiter.add_argument("--timeout", type=float, default=15)
-    waiter.add_argument("--json", action="store_true", help="Emit one JSON result on stdout")
+    for command in (status_parser, diagnostics, waiter):
+        command.add_argument("--json", action="store_true", help="Emit one JSON result on stdout")
+        command.add_argument("--bundle-id", help="Select the app by bundle identifier")
+        command.add_argument("--simulator", help="Select the iOS Simulator by UUID")
+        command.add_argument("--session", help="Select the exact session ID from status")
     args = parser.parse_args()
 
     if args.action == "xcode-prepare" and (
@@ -354,10 +498,16 @@ def main():
         return 0
 
     try:
-        root = Path(output("git", "rev-parse", "--show-toplevel")).resolve()
+        git_directory = args.project.parent if args.action == "xcode-install" else Path.cwd()
+        root = Path(output("git", "-C", git_directory, "rev-parse", "--show-toplevel")).resolve()
         state = under(root, args.state_dir)
-        if args.action == "status":
-            return status(args, state)
+        if args.action in ("setup", "xcode-install"):
+            return setup(args, root, state)
+        if args.action in ("status", "doctor"):
+            status, message, fields = session_status(args, state)
+            if args.action == "doctor" and status == "ready":
+                return doctor(args, root, message, fields)
+            return report(args, status, 0 if status == "ready" else 2, message, **fields)
         if args.action == "wait":
             if not math.isfinite(args.timeout) or args.timeout < 0:
                 raise ValueError("Timeout must be a nonnegative number of seconds.")
@@ -368,14 +518,14 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 prepare_xcode(args, root, state)
             else:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise ValueError("A hot-reload launch is already in progress for this worktree.") from None
                 launch(args, root, state)
         return 0
-    except BlockingIOError:
-        print("A hot-reload launch is already in progress for this worktree.", file=sys.stderr)
-        return 2
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
-        if args.action in ("status", "wait"):
+        if args.action in ("status", "wait", "doctor"):
             return report(args, "error", 2, str(error))
         print(error, file=sys.stderr)
         return 2
