@@ -26,6 +26,26 @@ class AgentCLITests(unittest.TestCase):
     def cli(self, *args):
         return subprocess.run([LAUNCHER, *args], cwd=self.root, text=True, capture_output=True)
 
+    def test_xcode_prepare_reports_effective_setting_conflicts_before_building(self):
+        settings = {
+            "PLATFORM_NAME": "iphonesimulator",
+            "HOTRELOADKIT_ENABLED": "NO",
+            "OTHER_LDFLAGS": "-framework Foundation",
+            "EMIT_FRONTEND_COMMAND_LINES": "YES",
+            "ENABLE_DEBUG_DYLIB": "NO",
+            "COMPILATION_CACHE_ENABLE_CACHING": "NO",
+            "SWIFT_ENABLE_BATCH_MODE": "NO",
+            "ENABLE_USER_SCRIPT_SANDBOXING": "NO",
+        }
+        result = subprocess.run(
+            [LAUNCHER, "xcode-prepare", "--validate-settings", "--source", self.source.parent],
+            cwd=self.root, env=settings | {"PATH": os.environ["PATH"]}, text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("HOTRELOADKIT_ENABLED is NO (requires YES)", result.stderr)
+        self.assertIn("OTHER_LDFLAGS is -framework Foundation (requires -Xlinker -interposable)", result.stderr)
+        self.assertFalse(self.state.exists())
+
     def json_result(self, code, status, *args):
         result = self.cli(*args, "--json")
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)

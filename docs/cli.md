@@ -6,6 +6,8 @@ The [Xcode installation](../README.md#installation) places the launcher at `MyAp
 
 Commit the generated `HotReloadKit` folder inside your `.xcodeproj` so teammates can build without repeating setup. Run **Enable Hot Reload** again after updating the package to refresh those files.
 
+If setup reports a conflicting build setting, check the app target's **Debug** settings for iOS Simulator in Xcode. Remove the conflicting override to inherit HotReloadKit's value, or set the required value for the Simulator. The generated Run Script also checks the effective settings at build time.
+
 ### Set up from a terminal
 
 From the app's Git worktree, run `hotreloadkit setup --project MyApp.xcodeproj --target MyApp --source MyApp`. Install the Xcodeproj Ruby gem with `gem install --user-install xcodeproj` if setup asks for it. The preview shows the local package reference, Debug configuration, and script. Pass `--apply` after reviewing the preview.

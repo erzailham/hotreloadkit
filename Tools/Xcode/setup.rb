@@ -1,6 +1,7 @@
 require 'pathname'
 require 'tempfile'
 require 'fileutils'
+require 'json'
 
 begin
   gem 'xcodeproj', '>= 1.28.1'
@@ -29,7 +30,33 @@ module HotReloadSetup
     %Q(#include "#{path}"\n)
   end
 
-  def self.install(project_path, target_name, checkout, script, mode)
+  def self.validate_target_settings(debug, required)
+    conflicts = debug.build_settings.each_with_object([]) do |(key, value), messages|
+      name = key.split('[', 2).first
+      expected = required[name]
+      next unless expected
+
+      sdk = key[/\[sdk=([^\]]+)\]/, 1]
+      next if sdk && !sdk.start_with?('iphonesimulator') && !File.fnmatch?(sdk, 'iphonesimulator')
+
+      actual = Array(value).join(' ').strip
+      next if actual == expected || actual == '$(inherited)' || actual == '${inherited}'
+      if name == 'OTHER_LDFLAGS'
+        flags = actual.split
+        next if flags.include?('$(inherited)') || flags.include?('${inherited}')
+        next if flags.each_cons(2).any? { |pair| pair == %w[-Xlinker -interposable] }
+        expected = '$(inherited) or -Xlinker -interposable'
+      end
+      messages << "#{key} is #{actual.empty? ? 'empty' : actual} (requires #{expected})."
+    end
+    return if conflicts.empty?
+
+    raise ArgumentError, "Debug target settings conflict with HotReloadKit. " \
+                         "Remove the overriding settings or give them the required value for iOS Simulator.\n" \
+                         "#{conflicts.join("\n")}"
+  end
+
+  def self.install(project_path, target_name, checkout, script, required, mode)
     begin
       project = Xcodeproj::Project.open(project_path)
     rescue RuntimeError => error
@@ -47,6 +74,7 @@ module HotReloadSetup
     if sdk && !sdk.to_s.start_with?('iphone') && !sdk.to_s.include?('$(')
       raise ArgumentError, "#{target_name} uses SDK #{sdk}. Choose an iOS app target."
     end
+    validate_target_settings(debug, required)
 
     phase = target.shell_script_build_phases.find { |item| item.name == PHASE_NAME }
     manual_phase = target.shell_script_build_phases.find do |item|
@@ -160,8 +188,8 @@ module HotReloadSetup
 end
 
 begin
-  project, target, checkout, script, mode = ARGV
-  HotReloadSetup.install(Pathname(project), target, Pathname(checkout), script, mode)
+  project, target, checkout, script, required, mode = ARGV
+  HotReloadSetup.install(Pathname(project), target, Pathname(checkout), script, JSON.parse(required), mode)
 rescue ArgumentError, SystemCallError, Xcodeproj::Informative, Nanaimo::Reader::ParseError => error
   abort "Setup failed: #{error.message}"
 end
