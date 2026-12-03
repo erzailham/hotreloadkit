@@ -4,6 +4,8 @@
 
 The [Xcode installation](../README.md#installation) places the launcher at `MyApp.xcodeproj/HotReloadKit/Support/hotreloadkit`. Use that path for `status`, `wait`, and `doctor`. The Xcode command watches directories that contain Swift files in the selected app target. If you need to specify the folders, enter `--source MyApp` in the command's arguments. Repeat `--source` for additional folders.
 
+Commit the generated `HotReloadKit` folder inside your `.xcodeproj` so teammates can build without repeating setup. Run **Enable Hot Reload** again after updating the package to refresh those files.
+
 ### Set up from a terminal
 
 From the app's Git worktree, run `hotreloadkit setup --project MyApp.xcodeproj --target MyApp --source MyApp`. Install the Xcodeproj Ruby gem with `gem install --user-install xcodeproj` if setup asks for it. The preview shows the local package reference, Debug configuration, and script. Pass `--apply` after reviewing the preview.
