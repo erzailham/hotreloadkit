@@ -4,13 +4,21 @@
 
 The [Xcode installation](../README.md#installation) places the launcher at `MyApp.xcodeproj/HotReloadKit/Support/hotreloadkit`. Use that path for `status`, `wait`, and `doctor`. The Xcode command watches directories that contain Swift files in the selected app target. If you need to specify the folders, enter `--source MyApp` in the command's arguments. Repeat `--source` for additional folders.
 
-Commit the generated `HotReloadKit` folder inside your `.xcodeproj` so teammates can build without repeating setup. Run **Enable Hot Reload** again after updating the package to refresh those files.
+For apps outside a Git worktree, setup watches Swift files under the folder containing the `.xcodeproj` and stores sessions in that folder's `.build/hotreloadkit`. The launcher installed by Xcode can find that directory even when run from a subfolder.
+
+Commit the generated `HotReloadKit` folder inside your `.xcodeproj` so teammates can build without repeating setup.
 
 If setup reports a conflicting build setting, check the app target's **Debug** settings for iOS Simulator in Xcode. Remove the conflicting override to inherit HotReloadKit's value, or set the required value for the Simulator. The generated Run Script also checks the effective settings at build time.
 
+### Choose a workspace, project or target
+
+For a workspace, pass `-workspace MyApp.xcworkspace -scheme MyApp` to the README's `xcodebuild` command. If several projects share a folder, pass `-project MyApp.xcodeproj` to that command. Pass `--project MyApp.xcodeproj` to `xcode-install` when the project is in a subfolder. The installer prompts when several projects or iOS app targets match. For noninteractive use, specify `--project` and `--target`. Override the detected source folders with one or more `--source` arguments.
+
+If Xcode shows **File → Packages → Enable Hot Reload**, you can use it instead of the terminal command. Both install the same Debug build phase. After a package update, repeat the installation to refresh the generated support files.
+
 ### Set up from a terminal
 
-From the app's Git worktree, run `hotreloadkit setup --project MyApp.xcodeproj --target MyApp --source MyApp`. Install the Xcodeproj Ruby gem with `gem install --user-install xcodeproj` if setup asks for it. The preview shows the local package reference, Debug configuration, and script. Pass `--apply` after reviewing the preview.
+From the app's project folder, run `hotreloadkit setup --project MyApp.xcodeproj --target MyApp --source MyApp`. Install the Xcodeproj Ruby gem with `gem install --user-install xcodeproj` if setup asks for it. The preview shows the local package reference, Debug configuration, and script. Pass `--apply` after reviewing the preview.
 
 Setup includes your existing target Debug configuration from the generated file and stores package and launcher paths relative to the Xcode project. Commit the generated configuration under the `.xcodeproj` and keep the HotReloadKit checkout at the same relative location on other machines. For generated Xcode projects, make the equivalent changes in the project generator. Add the [SwiftUI modifier or UIKit handler](../README.md#usage) before running the app.
 
@@ -56,7 +64,7 @@ The launcher prints the path to a JSON Lines log. The `watching` and `ready` sta
 
 Load the [HotReloadKit skill](../.agents/skills/hotreloadkit/SKILL.md) in your coding agent and give it access to the launcher. The skill checks the session, waits for the edit's result, and verifies visual changes in the Simulator when it can access the screen.
 
-Run the commands from the app's Git worktree. If you launched with a custom `--state-dir`, pass the same option before either subcommand.
+Run the commands from the app's project folder or Git worktree. If you launched with a custom `--state-dir`, pass the same option before either subcommand.
 
 ```sh
 hotreloadkit status --json

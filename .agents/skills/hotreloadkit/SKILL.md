@@ -9,7 +9,7 @@ Use this workflow for Swift view bodies and method implementations. Rebuild the 
 
 ## Identify the running app
 
-Run `hotreloadkit status --json` from the app’s Git worktree. When the intended bundle ID and Simulator UUID are known, add `--bundle-id <id> --simulator <uuid>` so another running app cannot take over the check. Use the checkout’s executable path if it is outside PATH. If the project uses a custom state directory, put `--state-dir <dir>` before the subcommand.
+Run `hotreloadkit status --json` from the app's project folder or Git worktree. When the intended bundle ID and Simulator UUID are known, add `--bundle-id <id> --simulator <uuid>` so another running app cannot take over the check. If the launcher is outside PATH, use the installed executable at `MyApp.xcodeproj/HotReloadKit/Support/hotreloadkit` or the checkout's executable. If the project uses a custom state directory, put `--state-dir <dir>` before the subcommand.
 
 - **ready** — Match `bundle_id` and `simulator_udid` to the intended app. Confirm the file is under one of the reported `source_roots`. Record `session_id` so a later launch cannot be mistaken for this one.
 - **starting** — Allow the watcher to initialize and check status again.

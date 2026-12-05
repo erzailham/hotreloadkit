@@ -8,12 +8,18 @@ Hot reload for SwiftUI and UIKit in the iOS Simulator. Save a supported Swift ed
 
 ## Installation
 
-Requires Xcode 16.3+, Python 3.9+, and an app in a Git worktree. The library supports iOS 15+.
+Use Xcode 16.3+ and Python 3.9+. Your app can target iOS 15+. Run it on an **iOS 16 or newer Simulator** for hot reload.
 
-1. In Xcode, choose **File → Add Package Dependencies** and enter `https://github.com/erzailham/hotreloadkit.git`. Choose **Branch → main** and add the **HotReloadKit** product to your app target.
-2. Choose **File → Packages → Enable Hot Reload**. Select your app target and allow the plugin to configure its Debug build.
+1. In Xcode, choose **File → Add Package Dependencies**, enter `https://github.com/erzailham/hotreloadkit.git`, select **Branch → main**, and add **HotReloadKit** to your app target.
+2. In Terminal, open the folder containing your `.xcodeproj` and paste this command once. It runs the installer from the package version Xcode resolves and finds your app target and Swift source folders.
 
-[CLI and manual setup](docs/cli.md#configure-an-xcode-app-target)
+   ```sh
+   xcodebuild -resolvePackageDependencies -clonedSourcePackagesDirPath .build/packages && .build/packages/checkouts/hotreloadkit/hotreloadkit xcode-install
+   ```
+
+3. Add the SwiftUI or UIKit integration below, then press **⌘R** and open that screen. When the Xcode console says **HotReloadKit is ready**, edit a view and press **⌘S**.
+
+Commit the updated `.xcodeproj`, including its generated `HotReloadKit` folder, so teammates can run the app directly. [Workspaces, multiple projects and Xcode menu setup](docs/cli.md#configure-an-xcode-app-target)
 
 ## Usage
 
@@ -61,7 +67,7 @@ final class ContentViewController: UIViewController {
 }
 ```
 
-Run the app in **Debug** on an iOS Simulator with **⌘R**. Change visible text, a color, or padding, then press **⌘S**. Rebuild for changes to stored properties, function signatures, assets, or dependencies.
+Use a **Debug** build. Try changing visible text, a color, or padding. Rebuild for changes to stored properties, function signatures, assets, or dependencies.
 
 ## Coding agents
 
@@ -74,7 +80,7 @@ Add the [HotReloadKit skill](.agents/skills/hotreloadkit) to your app repo's `.a
 
 ## Contributing
 
-Run `python3 -m unittest discover -s Tests/CLI`. For runtime changes, verify a save in the SwiftUI or UIKit example.
+Run `python3 -m unittest discover -s Tests/CLI`. With the xcodeproj gem installed, run `ruby Tests/Xcode/discovery_test.rb` to check target discovery. For runtime changes, verify a save in the SwiftUI or UIKit example.
 
 ## License
 
