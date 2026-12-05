@@ -5,9 +5,15 @@ import Foundation
 @MainActor
 enum XcodeReload {
     private static let started: Void = {
-        guard getenv("SWIFT_HOT_RELOAD_LOG") == nil,
-              let url = Bundle.main.url(forResource: "HotReloadKit", withExtension: "json")
-        else { return }
+        guard getenv("SWIFT_HOT_RELOAD_LOG") == nil else { return }
+        guard #available(iOS 16, *) else {
+            NSLog("HotReloadKit requires an iOS 16 or newer Simulator for hot reload.")
+            return
+        }
+        guard let url = Bundle.main.url(forResource: "HotReloadKit", withExtension: "json") else {
+            NSLog("HotReloadKit setup is missing. Follow the Installation steps at https://github.com/erzailham/hotreloadkit#installation, then run the app again.")
+            return
+        }
 
         do {
             let config = try JSONDecoder().decode(Configuration.self, from: Data(contentsOf: url))

@@ -1,4 +1,5 @@
 #if DEBUG && targetEnvironment(simulator)
+import Darwin
 import Foundation
 
 final class HotReloadSession {
@@ -71,7 +72,11 @@ final class HotReloadSession {
     }
 
     private func reload(_ file: String, engine: InjectionBase) {
-        let source = URL(fileURLWithPath: file).resolvingSymlinksInPath().path
+        let buildSource = URL(fileURLWithPath: file).resolvingSymlinksInPath().path
+        guard let canonicalPath = realpath(buildSource, nil) else { return }
+        defer { free(canonicalPath) }
+        // Foundation uses /var in build paths, while the launcher records /private/var.
+        let source = String(cString: canonicalPath)
         guard source.hasSuffix(".swift"), source.hasPrefix(worktree + "/"),
               sourceRoots.contains(where: { source.hasPrefix($0 + "/") }) else { return }
         var metadata = stat()
@@ -81,7 +86,7 @@ final class HotReloadSession {
         self.attempt = attempt
         didReload = false
         compilerErrors = nil
-        engine.inject(source: source)
+        engine.inject(source: buildSource)
         if didReload {
             emit("reloaded", attempt: attempt)
         } else {
@@ -102,6 +107,7 @@ final class HotReloadSession {
                 "timestamp": reloaded ? Date().timeIntervalSince1970 : timestamp
             ]
             if stage == "ready" {
+                NSLog("HotReloadKit is ready. Save a Swift edit to reload.")
                 event["pid"] = ProcessInfo.processInfo.processIdentifier
             }
             if let attempt {
