@@ -109,7 +109,7 @@ module HotReloadSetup
     existing = debug.base_configuration_reference&.real_path
     anchor = debug.base_configuration_reference_anchor
     if anchor
-      existing = anchor.real_path.join(debug.base_configuration_reference_relative_path)
+      existing = Objects::GroupableHelper.real_path(anchor).join(debug.base_configuration_reference_relative_path)
     end
     engine_config = checkout.join('Tools/Xcode/HotReloadKit-Debug.xcconfig')
     if existing && existing != wrapper && !existing.file?
@@ -183,11 +183,29 @@ module HotReloadSetup
       wrapper.delete if existing != wrapper
       raise
     end
-    puts 'Configured. Add the SwiftUI modifier or UIKit handler, then run on an iOS Simulator.'
+    puts 'Configured. Add the SwiftUI modifier or UIKit handler, then run on an iOS Simulator.' unless from_xcode
   end
 end
 
 begin
+  if ARGV.first == '--discover'
+    project = Xcodeproj::Project.open(ARGV.fetch(1))
+    targets = {}
+    project.native_targets.each do |target|
+      next unless target.product_type == 'com.apple.product-type.application'
+      next unless target.platform_name == :ios
+
+      roots = target.source_build_phase.files_references.compact
+                    .select { |file| file.path.to_s.end_with?('.swift') }
+                    .map { |file| file.real_path.dirname.to_s }
+      target.file_system_synchronized_groups.each do |group|
+        roots << HotReloadSetup::Objects::GroupableHelper.real_path(group).to_s
+      end
+      targets[target.name] = roots.uniq.sort
+    end
+    puts JSON.generate(targets)
+    exit
+  end
   project, target, checkout, script, required, mode = ARGV
   HotReloadSetup.install(Pathname(project), target, Pathname(checkout), script, JSON.parse(required), mode)
 rescue ArgumentError, SystemCallError, Xcodeproj::Informative, Nanaimo::Reader::ParseError => error

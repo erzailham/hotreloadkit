@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import time
@@ -25,6 +26,43 @@ class AgentCLITests(unittest.TestCase):
 
     def cli(self, *args):
         return subprocess.run([LAUNCHER, *args], cwd=self.root, text=True, capture_output=True)
+
+    def test_installer_lists_projects_when_it_needs_a_selection(self):
+        projects = [self.root / name for name in ("Demo.xcodeproj", "Other.xcodeproj")]
+        for project in projects:
+            project.mkdir()
+        result = subprocess.run(
+            [LAUNCHER, "xcode-install"], cwd=self.root, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--project", result.stderr)
+        for project in projects:
+            self.assertIn(project.name, result.stderr)
+            self.assertEqual(list(project.iterdir()), [])
+
+    def test_installed_launcher_finds_session_from_subdirectory_without_git(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            project = Path(scratch).resolve()
+            source = project / "Sources"
+            source.mkdir()
+            launcher = project / "MyApp.xcodeproj/HotReloadKit/Support/hotreloadkit"
+            launcher.parent.mkdir(parents=True)
+            shutil.copy2(LAUNCHER, launcher)
+
+            state = project / ".build/hotreloadkit"
+            session = state / "session-test"
+            session.mkdir(parents=True)
+            (state / "current").write_text(session.name + "\n")
+            (session / "session.json").write_text(json.dumps(self.metadata()))
+            (session / "events.jsonl").touch()
+
+            result = subprocess.run(
+                [launcher, "status", "--json"], cwd=source, text=True, capture_output=True,
+                env=os.environ | {"GIT_CEILING_DIRECTORIES": str(project.parent)},
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(json.loads(result.stdout)["session_id"], session.name)
 
     def test_xcode_prepare_reports_effective_setting_conflicts_before_building(self):
         settings = {

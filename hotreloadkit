@@ -27,10 +27,33 @@ def output(*command):
     return subprocess.check_output(command, text=True).strip()
 
 
+def project_root(args):
+    if args.action == "xcode-prepare" and args.project_root:
+        return args.project_root.resolve()
+
+    directory = args.project.parent if args.action in ("setup", "xcode-install") else Path.cwd()
+    result = subprocess.run(
+        ["git", "-C", directory, "rev-parse", "--show-toplevel"],
+        env=os.environ | {"LC_ALL": "C"}, capture_output=True, text=True,
+    )
+    if result.returncode == 0:
+        return Path(result.stdout.strip()).resolve()
+    if result.returncode != 128 or "not a git repository" not in result.stderr:
+        raise ValueError(result.stderr.strip() or f"Could not locate the project from {directory}.")
+    if args.action == "launch":
+        raise ValueError("Run launch from the app's Git worktree.")
+    if args.action in ("status", "doctor", "wait") and (
+        CHECKOUT.name == "Support" and CHECKOUT.parent.name == "HotReloadKit"
+        and CHECKOUT.parent.parent.suffix == ".xcodeproj"
+    ):
+        return CHECKOUT.parents[2]
+    return directory.resolve()
+
+
 def under(root, path):
     resolved = (root / path).resolve()
     if not resolved.is_relative_to(root):
-        raise ValueError(f"Path must be inside this Git worktree: {resolved}")
+        raise ValueError(f"Path must be inside the project root ({root}): {resolved}")
     return resolved
 
 
@@ -113,7 +136,7 @@ def process_identity(pid):
 def prepare_xcode(args, root, state):
     sources = [under(root, source) for source in args.source]
     if not all(source.is_dir() for source in sources):
-        raise ValueError("Each watched source root must be a directory in the Git worktree.")
+        raise ValueError("Each watched source root must be a directory in the project.")
 
     # The nested engine build must select its own SDK and output paths.
     names = ("PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "DEVELOPER_DIR", "TOOLCHAINS")
@@ -168,26 +191,50 @@ def validate_xcode_settings():
                          "Check target overrides in Xcode.\n" + "\n".join(conflicts))
 
 
+def choose(items, description, option):
+    if len(items) == 1:
+        return items[0]
+    if not items:
+        raise ValueError(f"No {description} found. Specify {option}.")
+    choices = "\n".join(f"  {index}. {item}" for index, item in enumerate(items, 1))
+    print(f"Choose a {description}:\n{choices}", file=sys.stderr)
+    if not sys.stdin.isatty():
+        raise ValueError(f"Specify {option} to select a {description}.")
+    print("Number: ", end="", file=sys.stderr, flush=True)
+    answer = sys.stdin.readline().strip()
+    if not answer.isascii() or not answer.isdecimal() or not 1 <= int(answer) <= len(items):
+        raise ValueError(f"Invalid selection. Run setup again or specify {option}.")
+    return items[int(answer) - 1]
+
+
 def setup(args, root, state):
     project = under(root, args.project)
     if project.suffix != ".xcodeproj" or not (project / "project.pbxproj").is_file():
-        raise ValueError(f"Choose an .xcodeproj in this worktree: {project}")
+        raise ValueError(f"Choose an .xcodeproj in this project: {project}")
     from_xcode = args.action == "xcode-install"
+    if from_xcode:
+        cache = args.tool_cache or state / "setup-tools"
+        env = setup_environment(cache.resolve())
+        if not args.target or not args.source:
+            targets = json.loads(subprocess.check_output(
+                ["/usr/bin/ruby", CHECKOUT / "Tools/Xcode/setup.rb", "--discover", project], env=env
+            ))
+            args.target = args.target or choose(sorted(targets), "iOS app target", "--target")
+            if args.target not in targets:
+                raise ValueError(f"No iOS app target named {args.target}. Available: {', '.join(sorted(targets))}")
+            args.source = args.source or targets[args.target]
+            if not args.source:
+                raise ValueError(f"No Swift source folders found for {args.target}. Specify --source.")
     sources = list(dict.fromkeys(under(root, source) for source in args.source))
-    if from_xcode and not sources:
-        inferred = under(root, project.parent / args.target)
-        if not inferred.is_dir():
-            raise ValueError("Set --source to the Swift source folder in the Xcode command's arguments.")
-        sources.append(inferred)
     if not all(source.is_dir() for source in sources):
-        raise ValueError("Each watched source root must be a directory in the Git worktree.")
+        raise ValueError("Each watched source root must be a directory in the project.")
 
     def from_srcroot(path):
         return '"$SRCROOT"/' + shlex.quote(os.path.relpath(path, project.parent))
 
     support = project / "HotReloadKit" / "Support" if from_xcode else CHECKOUT
     command = ["exec", from_srcroot(support / "hotreloadkit"), "--state-dir", from_srcroot(state),
-               "xcode-prepare", "--validate-settings"]
+               "xcode-prepare", "--project-root", from_srcroot(root), "--validate-settings"]
     for source in sources:
         command += ["--source", from_srcroot(source)]
     script = '''[ "$CONFIGURATION" = Debug ] && [ "$PLATFORM_NAME" = iphonesimulator ] || exit 0
@@ -202,7 +249,14 @@ cd "$SRCROOT" || exit 1
     command = ["ruby", CHECKOUT / "Tools/Xcode/setup.rb", project, args.target, support, script,
                json.dumps(simulator_settings(CHECKOUT))]
     if from_xcode:
-        return install_from_xcode(args, command, support)
+        result = install_from_xcode(command, support, env, state)
+        if result == 0:
+            print(f"Target: {args.target} (Debug iOS Simulator)")
+            print("Watched Swift source directories:")
+            for source in sources:
+                print(f"  {source.relative_to(root).as_posix()}")
+            print("Next: add the SwiftUI modifier or UIKit handler, run on a Simulator, then save a Swift edit.")
+        return result
     if not args.apply:
         return subprocess.run([*command, "preview"]).returncode
 
@@ -213,8 +267,7 @@ cd "$SRCROOT" || exit 1
         return subprocess.run([*command, "apply"]).returncode
 
 
-def install_from_xcode(args, command, support):
-    cache = args.tool_cache.resolve()
+def setup_environment(cache):
     cache.mkdir(parents=True, exist_ok=True)
     env = os.environ | {
         "GEM_HOME": str(cache),
@@ -225,11 +278,19 @@ def install_from_xcode(args, command, support):
     with (cache / "setup.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not (cache / "specifications/xcodeproj-1.28.1.gemspec").is_file():
+            print("Downloading the Xcode project editor into the setup cache.", flush=True)
             subprocess.run(
                 ["/usr/bin/gem", "install", "--norc", "--no-document",
                  "--install-dir", cache, "xcodeproj", "--version", "1.28.1"],
                 env=env, check=True,
             )
+    return env
+
+
+def install_from_xcode(command, support, env, state):
+    state.mkdir(parents=True, exist_ok=True)
+    with (state / "setup.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
         command[0] = "/usr/bin/ruby"
         if subprocess.run([*command, "check"], env=env).returncode:
             return 2
@@ -502,6 +563,7 @@ def main():
     start.add_argument("--build-only", action="store_true")
     xcode = commands.add_parser("xcode-prepare", help="Prepare hot reload from an Xcode Run Script build phase")
     xcode.add_argument("--source", action="append", required=True)
+    xcode.add_argument("--project-root", type=Path)
     xcode.add_argument("--validate-settings", action="store_true")
     installer = commands.add_parser("setup", help="Preview or install hot reload in an Xcode app target")
     installer.add_argument("--project", required=True, type=lambda value: Path(value).absolute())
@@ -509,10 +571,10 @@ def main():
     installer.add_argument("--source", required=True, action="append", type=lambda value: Path(value).absolute())
     installer.add_argument("--apply", action="store_true", help="Write the previewed Xcode configuration")
     plugin = commands.add_parser("xcode-install", help="Configure a target that already links the package")
-    plugin.add_argument("--project", required=True, type=lambda value: Path(value).absolute())
-    plugin.add_argument("--target", required=True)
+    plugin.add_argument("--project", type=lambda value: Path(value).absolute())
+    plugin.add_argument("--target")
     plugin.add_argument("--source", action="append", default=[], type=lambda value: Path(value).absolute())
-    plugin.add_argument("--tool-cache", required=True, type=Path)
+    plugin.add_argument("--tool-cache", type=Path)
     status_parser = commands.add_parser("status", help="Check the current hot-reload session")
     diagnostics = commands.add_parser("doctor", help="Diagnose the running session or a Swift file")
     diagnostics.add_argument("file", nargs="?", type=lambda value: Path(value).absolute())
@@ -536,8 +598,9 @@ def main():
     try:
         if args.action == "xcode-prepare" and args.validate_settings:
             validate_xcode_settings()
-        git_directory = args.project.parent if args.action == "xcode-install" else Path.cwd()
-        root = Path(output("git", "-C", git_directory, "rev-parse", "--show-toplevel")).resolve()
+        if args.action == "xcode-install" and args.project is None:
+            args.project = choose(sorted(Path.cwd().glob("*.xcodeproj")), "Xcode project", "--project")
+        root = project_root(args)
         state = under(root, args.state_dir)
         if args.action in ("setup", "xcode-install"):
             return setup(args, root, state)
