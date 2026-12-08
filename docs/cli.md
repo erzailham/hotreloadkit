@@ -2,19 +2,32 @@
 
 ## Configure an Xcode app target
 
-The [Xcode installation](../README.md#installation) places the launcher at `MyApp.xcodeproj/HotReloadKit/Support/hotreloadkit`. Use that path for `status`, `wait`, and `doctor`. The Xcode command watches directories that contain Swift files in the selected app target. If you need to specify the folders, enter `--source MyApp` in the command's arguments. Repeat `--source` for additional folders.
+The [Xcode installation](../README.md#installation) places the launcher at `MyApp.xcodeproj/HotReloadKit/Support/hotreloadkit`. Use that path for `status`, `wait`, `doctor`, `uninstall`, and `--version`. The Xcode command watches directories that contain Swift files in the selected app target. If you need to specify the folders, enter `--source MyApp` in the command's arguments. Repeat `--source` for additional folders.
 
 For apps outside a Git worktree, setup watches Swift files under the folder containing the `.xcodeproj` and stores sessions in that folder's `.build/hotreloadkit`. The launcher installed by Xcode can find that directory even when run from a subfolder.
 
-Commit the generated `HotReloadKit` folder inside your `.xcodeproj` so teammates can build without repeating setup.
+Add `.build/` to `.gitignore`, and commit the generated `HotReloadKit` folder inside your `.xcodeproj` so teammates can build without repeating setup. The reload engine is cached by version, architecture, and Xcode build inside `.build/hotreloadkit`, so subsequent builds reuse the cached dylib offline. Set `HOTRELOADKIT_REBUILD_ENGINE=YES` to force a rebuild of the engine.
 
-If setup reports a conflicting build setting, check the app target's **Debug** settings for iOS Simulator in Xcode. Remove the conflicting override to inherit HotReloadKit's value, or set the required value for the Simulator. The generated Run Script also checks the effective settings at build time.
+If setup reports a conflicting build setting, check the app target's **Debug** (or selected `--configuration`) settings for iOS Simulator in Xcode. Remove the conflicting override to inherit HotReloadKit's value, or set the required value for the Simulator. The generated Run Script also checks the effective settings at build time.
 
-### Choose a workspace, project or target
+### Choose a workspace, project, configuration, or target
 
 For a workspace, pass `-workspace MyApp.xcworkspace -scheme MyApp` to the README's `xcodebuild` command. If several projects share a folder, pass `-project MyApp.xcodeproj` to that command. Pass `--project MyApp.xcodeproj` to `xcode-install` when the project is in a subfolder. The installer prompts when several projects or iOS app targets match. For noninteractive use, specify `--project` and `--target`. Override the detected source folders with one or more `--source` arguments.
 
-If Xcode shows **File → Packages → Enable Hot Reload**, you can use it instead of the terminal command. Both install the same Debug build phase. After a package update, repeat the installation to refresh the generated support files.
+If your app uses a custom Debug build configuration (such as `Debug-Staging` or `Development`), pass `--configuration Debug-Staging` to `xcode-install`, `setup`, `launch`, or `uninstall`.
+
+If Xcode shows **File → Packages → Enable Hot Reload**, you can use it instead of the terminal command. Both install the same build phase and discover the same source roots. After updating the HotReloadKit package, repeat the installation to refresh the generated support files—if the support files fall behind the package version, HotReloadKit logs a reminder in the Xcode console.
+
+### Uninstall
+
+Preview the removal first, then pass `--apply` to remove the `HotReloadKit` Run Script phase, restore your previous base `.xcconfig` (if any), and delete the generated `HotReloadKit` folder inside your `.xcodeproj`:
+
+```sh
+MyApp.xcodeproj/HotReloadKit/Support/hotreloadkit uninstall
+MyApp.xcodeproj/HotReloadKit/Support/hotreloadkit uninstall --apply
+```
+
+Add `--target MyApp` or `--configuration Debug-Staging` when targeting a specific target or custom build configuration. Afterwards, remove the HotReloadKit Swift package dependency and your `.hotreload()` / `HotReload.onReload` calls in Xcode.
 
 ### Set up from a terminal
 
@@ -29,9 +42,10 @@ Setup includes your existing target Debug configuration from the generated file 
 3. In the app target's **Build Phases**, add a **Run Script** phase with the script below. Replace the launcher path with your checkout's executable and `MyApp` with your Swift source directory. The app project and watched sources must be in the same Git worktree. Repeat `--source` for additional directories.
 
 ```sh
+[ "$CONFIGURATION" = Debug ] && [ "$PLATFORM_NAME" = iphonesimulator ] || exit 0
 if [ "$HOTRELOADKIT_ENABLED" = YES ]; then
     cd "$SRCROOT" || exit 1
-    exec "/path/to/hotreloadkit/hotreloadkit" xcode-prepare --source "$SRCROOT/MyApp"
+    exec "/path/to/hotreloadkit/hotreloadkit" xcode-prepare --validate-settings --source "$SRCROOT/MyApp"
 fi
 ```
 
@@ -46,7 +60,7 @@ Keep the checkout together. Run its launcher by absolute path or symlink it onto
     --source Examples/SwiftUI/SwiftUIDemo --simulator SIMULATOR_UUID
 ```
 
-The launcher stores builds and sessions in `.build/hotreloadkit` under the app's Git worktree. Ignore that directory in Git, or pass `--state-dir` before the subcommand to choose another ignored directory within the worktree.
+The launcher stores builds and sessions in `.build/hotreloadkit` under the app's Git worktree and automatically prunes old stopped sessions. Ignore `.build/` in Git, or pass `--state-dir` before the subcommand to choose another ignored directory within the worktree.
 
 Run the example command from the HotReloadKit checkout. Replace `SIMULATOR_UUID` with a booted iOS device ID from `xcrun simctl list devices booted`.
 
@@ -58,7 +72,7 @@ The launcher prints the path to a JSON Lines log. The `watching` and `ready` sta
 
 - Exit **0** prints the matching `reloaded` event to stdout.
 - Exit **1** prints the matching failure to stderr.
-- Exit **2** reports a timeout or setup error.
+- Exit **2** reports a timeout, stopped app process, unwatched file, or setup error.
 
 ## Use with coding agents
 
@@ -74,7 +88,9 @@ hotreloadkit wait Sources/MyApp/ContentView.swift --json
 Each result is one JSON object on stdout with `schema_version: 1` and a `status` string. A `message` gives context when available.
 
 - `status` returns `ready` (exit **0**) once the watcher is ready and that same app process is still running. A ready result identifies the session, simulator UUID, bundle ID, PID, watched source roots, and event log. `starting`, `no_session`, `stopped`, `unknown` (an older session without launch metadata), and `error` return exit **2**.
-- `wait --json` matches the exact modification time captured when it starts. `reloaded` (exit **0**) and `failed` (exit **1**) include the underlying `event`. Read `event.diagnostics` for failures. `timeout`, `unwatched`, `no_session`, and `error` return exit **2**. A `reloaded` event confirms the engine applied the code. Check the Simulator to verify its visual effect.
+- `wait --json` matches the exact modification time captured when it starts. `reloaded` (exit **0**) and `failed` (exit **1**) include the underlying `event`. Read `event.diagnostics` for failures. `stopped`, `timeout`, `unwatched`, `no_session`, and `error` return exit **2**. A `reloaded` event confirms the engine applied the code. Check the Simulator to verify its visual effect.
+
+HotReloadKit stays inactive automatically during Xcode SwiftUI Previews (`XCODE_RUNNING_FOR_PREVIEWS=1`) and XCTest runs (`XCTestConfigurationFilePath`), so previews and unit tests do not hijack the active simulator session.
 
 ### Select a running app
 

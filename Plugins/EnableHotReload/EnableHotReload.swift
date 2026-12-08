@@ -44,8 +44,9 @@ extension EnableHotReload: XcodeCommandPlugin {
         let selectedNames = options.extractOption(named: "target")
         let projects = options.extractOption(named: "project")
         let sources = options.extractOption(named: "source")
-        guard options.remainingArguments.isEmpty, projects.count <= 1 else {
-            throw InstallError(message: "Use --target to select an app, --project for its .xcodeproj, or --source for each Swift source folder.")
+        let configurations = options.extractOption(named: "configuration")
+        guard options.remainingArguments.isEmpty, projects.count <= 1, configurations.count <= 1 else {
+            throw InstallError(message: "Use --target to select an app, --project for its .xcodeproj, --configuration for its build configuration, or --source for each Swift source folder.")
         }
 
         let project = context.xcodeProject
@@ -80,15 +81,16 @@ extension EnableHotReload: XcodeCommandPlugin {
                 projectURL = project
             }
         }
-        let sourceRoots = sources.isEmpty
-            ? Set(target.inputFiles.filter { $0.url.pathExtension == "swift" }
-                .map { $0.url.deletingLastPathComponent().path }).sorted()
-            : sources.map { URL(fileURLWithPath: $0, relativeTo: projectURL.deletingLastPathComponent()).path }
+        let sourceArgs = sources.flatMap { source in
+            ["--source", URL(fileURLWithPath: source, relativeTo: projectURL.deletingLastPathComponent()).path]
+        }
+        let configurationArgs = configurations.first.map { ["--configuration", $0] } ?? []
         try install(
             directory: projectURL.deletingLastPathComponent(),
             cache: context.pluginWorkDirectoryURL,
             arguments: ["--project", projectURL.path, "--target", target.displayName]
-                + sourceRoots.flatMap { ["--source", $0] }
+                + configurationArgs
+                + sourceArgs
         )
     }
 }

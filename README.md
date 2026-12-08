@@ -10,7 +10,7 @@ Hot reload for SwiftUI and UIKit in the iOS Simulator. Save a supported Swift ed
 
 Use Xcode 16.3+ and Python 3.9+. Your app can target iOS 15+. Run it on an **iOS 16 or newer Simulator** for hot reload.
 
-1. In Xcode, choose **File → Add Package Dependencies**, enter `https://github.com/erzailham/hotreloadkit.git`, select **Branch → main**, and add **HotReloadKit** to your app target.
+1. In Xcode, choose **File → Add Package Dependencies**, enter `https://github.com/erzailham/hotreloadkit.git`, select **Up to Next Major Version** from **`1.0.0`**, and add **HotReloadKit** to your app target.
 2. In Terminal, open the folder containing your `.xcodeproj` and paste this command once. It runs the installer from the package version Xcode resolves and finds your app target and Swift source folders.
 
    ```sh
@@ -19,13 +19,13 @@ Use Xcode 16.3+ and Python 3.9+. Your app can target iOS 15+. Run it on an **iOS
 
 3. Add the SwiftUI or UIKit integration below, then press **⌘R** and open that screen. When the Xcode console says **HotReloadKit is ready**, edit a view and press **⌘S**.
 
-Commit the updated `.xcodeproj`, including its generated `HotReloadKit` folder, so teammates can run the app directly. [Workspaces, multiple projects and Xcode menu setup](docs/cli.md#configure-an-xcode-app-target)
+Add `.build/` to your `.gitignore` (setup downloads packages into `.build/packages`, which you can delete afterwards, and builds store local reload state in `.build/hotreloadkit`). Commit the updated `.xcodeproj`, including its generated `HotReloadKit` folder, so teammates can run the app directly. [Workspaces, custom configurations, Xcode menu setup, and uninstall](docs/cli.md#configure-an-xcode-app-target)
 
 ## Usage
 
 ### SwiftUI
 
-Add `.hotreload()` to the view you want to refresh. Keep it inside your navigation container if you want the current route to survive a reload.
+Add `.hotreload()` to the view you want to refresh. Keep it inside your navigation container if you want the current route and surrounding `@State` to survive a reload (a reload resets state owned inside the wrapped view).
 
 ```swift
 import HotReloadKit
@@ -40,6 +40,8 @@ struct MyApp: App {
     }
 }
 ```
+
+Pass `.hotreload(showsStatus: true)`—or wrap a view in `HotReloadRoot { ... }`—to show a top status pill with reload timing and compile diagnostics. `HotReloadRoot(showsStatus: false) { ... }` hides the pill.
 
 ### UIKit
 
@@ -67,7 +69,7 @@ final class ContentViewController: UIViewController {
 }
 ```
 
-Use a **Debug** build. Try changing visible text, a color, or padding. Rebuild for changes to stored properties, function signatures, assets, or dependencies.
+Use a **Debug** build on an iOS Simulator. HotReloadKit compiles to a no-op for Release and device builds, and automatically stays inactive during Xcode SwiftUI Previews and XCTest runs. Try changing visible text, a color, or padding. Rebuild for changes to stored properties, function signatures, assets, or dependencies.
 
 ## Coding agents
 
@@ -80,7 +82,7 @@ Add the [HotReloadKit skill](.agents/skills/hotreloadkit) to your app repo's `.a
 
 ## Contributing
 
-Run `python3 -m unittest discover -s Tests/CLI`. With the xcodeproj gem installed, run `ruby Tests/Xcode/discovery_test.rb` to check target discovery. For runtime changes, verify a save in the SwiftUI or UIKit example.
+Run `swift test` and `python3 -m unittest discover -s Tests/CLI`. With the `xcodeproj` gem installed, run `ruby Tests/Xcode/discovery_test.rb && ruby Tests/Xcode/setup_test.rb` to check Xcode target discovery, installation, and uninstall. For runtime changes, verify a save in the SwiftUI or UIKit example.
 
 ## License
 

@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: macos-15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Swift package tests (macOS)
+        run: swift test -Xswiftc -warnings-as-errors
+
+      - name: Build HotReloadKit for iOS Simulator and iOS Device
+        run: |
+          xcodebuild -scheme HotReloadKit -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES build
+          xcodebuild -scheme HotReloadKit -configuration Release \
+            -destination 'generic/platform=iOS' \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES build
+
+      - name: Run Swift package tests (iOS Simulator)
+        run: |
+          SIM_ID=$(xcrun simctl list devices available --json | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)["devices"]
+          for runtime in sorted(data, reverse=True):
+              if ".iOS-" not in runtime:
+                  continue
+              for device in data[runtime]:
+                  if device.get("isAvailable") and "iPhone" in device.get("name", ""):
+                      print(device["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          ')
+          echo "Testing on iOS Simulator $SIM_ID"
+          xcodebuild test -scheme HotReloadKit -destination "platform=iOS Simulator,id=$SIM_ID"
+
+      - name: Build SwiftUI and UIKit examples (Release iOS)
+        run: |
+          xcodebuild -project Examples/SwiftUI/SwiftUIDemo.xcodeproj -scheme SwiftUIDemo \
+            -configuration Release -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO build
+          xcodebuild -project Examples/UIKit/UIKitDemo.xcodeproj -scheme UIKitDemo \
+            -configuration Release -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO build
+
+      - name: Run Python CLI tests
+        run: python3 -m unittest discover -s Tests/CLI -v
+
+      - name: Run Ruby Xcode setup tests
+        run: |
+          GEM_DIR="$RUNNER_TEMP/xcodeproj-gems"
+          mkdir -p "$GEM_DIR"
+          /usr/bin/gem install --norc --no-document --install-dir "$GEM_DIR" xcodeproj --version 1.28.1
+          GEM_PATH="$GEM_DIR:$(/usr/bin/gem env gempath)" /usr/bin/ruby Tests/Xcode/discovery_test.rb
+          GEM_PATH="$GEM_DIR:$(/usr/bin/gem env gempath)" /usr/bin/ruby Tests/Xcode/setup_test.rb

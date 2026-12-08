@@ -76,7 +76,7 @@
 			buildPhases = (
 				C19E3134EDC0FDE85600BFB8 /* Sources */,
 				D4F87E8088565B511393BBB9 /* Frameworks */,
-				6A471062C089440FAE8151A5 /* Prepare Hot Reload */,
+				6A471062C089440FAE8151A5 /* HotReloadKit */,
 			);
 			buildRules = (
 			);
@@ -124,17 +124,17 @@
 /* End PBXProject section */
 
 /* Begin PBXShellScriptBuildPhase section */
-		6A471062C089440FAE8151A5 /* Prepare Hot Reload */ = {
+		6A471062C089440FAE8151A5 /* HotReloadKit */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
 			files = ();
 			inputPaths = ();
-			name = "Prepare Hot Reload";
+			name = HotReloadKit;
 			outputPaths = ();
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "cd \"$SRCROOT\"\nexec \"$SRCROOT/../../hotreloadkit\" xcode-prepare --source \"$SRCROOT/SwiftUIDemo\"\n";
+			shellScript = "[ \"$CONFIGURATION\" = Debug ] && [ \"$PLATFORM_NAME\" = iphonesimulator ] || exit 0\n[ \"$HOTRELOADKIT_SKIP_XCODE_PREPARE\" != YES ] || exit 0\nif [ \"$ENABLE_USER_SCRIPT_SANDBOXING\" != NO ]; then\n    echo \"error: HotReloadKit requires ENABLE_USER_SCRIPT_SANDBOXING = NO for Debug iOS Simulator builds.\" >&2\n    exit 1\nfi\ncd \"$SRCROOT\" || exit 1\nexec \"$SRCROOT\"/../../hotreloadkit xcode-prepare --validate-settings --source \"$SRCROOT\"/SwiftUIDemo\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 

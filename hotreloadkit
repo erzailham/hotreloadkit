@@ -16,22 +16,37 @@ import time
 from pathlib import Path
 
 
+VERSION = "1.0.0"
 ENGINE = Path(__file__).resolve().parent / "Tools" / "InjectionLite"
 RELEASE = "3.0.3"
 REVISION = "a74f69ece85789c565760a8fca2d6eb8bea57eda"
 REPOSITORY = "https://github.com/johnno1962/InjectionLite.git"
 CHECKOUT = ENGINE.parents[1]
+VALID_SIMULATOR_ARCHS = ("arm64", "x86_64")
+PROXY_ENV_NAMES = (
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO", "SSH_AUTH_SOCK",
+)
 
 
 def output(*command):
     return subprocess.check_output(command, text=True).strip()
 
 
+def is_installed_support_launcher():
+    return (
+        CHECKOUT.name == "Support"
+        and CHECKOUT.parent.name == "HotReloadKit"
+        and CHECKOUT.parent.parent.suffix == ".xcodeproj"
+    )
+
+
 def project_root(args):
     if args.action == "xcode-prepare" and args.project_root:
         return args.project_root.resolve()
 
-    directory = args.project.parent if args.action in ("setup", "xcode-install") else Path.cwd()
+    directory = args.project.parent if args.action in ("setup", "xcode-install", "uninstall") else Path.cwd()
     result = subprocess.run(
         ["git", "-C", directory, "rev-parse", "--show-toplevel"],
         env=os.environ | {"LC_ALL": "C"}, capture_output=True, text=True,
@@ -42,10 +57,7 @@ def project_root(args):
         raise ValueError(result.stderr.strip() or f"Could not locate the project from {directory}.")
     if args.action == "launch":
         raise ValueError("Run launch from the app's Git worktree.")
-    if args.action in ("status", "doctor", "wait") and (
-        CHECKOUT.name == "Support" and CHECKOUT.parent.name == "HotReloadKit"
-        and CHECKOUT.parent.parent.suffix == ".xcodeproj"
-    ):
+    if args.action in ("status", "doctor", "wait") and is_installed_support_launcher():
         return CHECKOUT.parents[2]
     return directory.resolve()
 
@@ -65,19 +77,65 @@ def build(command, log, cwd, env=None):
         raise ValueError(f"Build failed. See {log}")
 
 
-def build_engine(directory, env=None):
+def simulator_archs(env=None):
+    source = os.environ if env is None else env
+    requested = [arch for arch in source.get("ARCHS", "").split() if arch in VALID_SIMULATOR_ARCHS]
+    if requested:
+        return sorted(set(requested))
+    machine = os.uname().machine
+    return [machine] if machine in VALID_SIMULATOR_ARCHS else ["arm64"]
+
+
+def xcode_build_identity(env=None):
+    source = os.environ if env is None else env
+    if source.get("XCODE_PRODUCT_BUILD_VERSION"):
+        sdk = source.get("SDK_VERSION", "")
+        return f"{source['XCODE_PRODUCT_BUILD_VERSION']}-{sdk}".strip("-")
+    result = subprocess.run(
+        ["xcodebuild", "-version"], env=env, capture_output=True, text=True, check=True,
+    )
+    return "-".join(line.strip() for line in result.stdout.splitlines() if line.strip())
+
+
+def engine_fingerprint():
     patch = ENGINE / "injection-lite.patch"
     shim = ENGINE / "HotReloadSession.swift"
     pins = ENGINE / "Package.resolved"
-    fingerprint = hashlib.sha256(patch.read_bytes() + shim.read_bytes() + pins.read_bytes()).hexdigest()[:12]
+    return hashlib.sha256(patch.read_bytes() + shim.read_bytes() + pins.read_bytes()).hexdigest()[:12]
+
+
+def engine_cache_key(fingerprint, archs, xcode_id):
+    raw = f"{RELEASE}\0{fingerprint}\0{' '.join(archs)}\0{xcode_id}".encode()
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def build_engine(directory, env=None, archs=None, xcode_id=None):
+    patch = ENGINE / "injection-lite.patch"
+    shim = ENGINE / "HotReloadSession.swift"
+    pins = ENGINE / "Package.resolved"
+    fingerprint = engine_fingerprint()
+    resolved_archs = archs or simulator_archs(env)
+    resolved_xcode = xcode_id or xcode_build_identity(env)
+    cache_key = engine_cache_key(fingerprint, resolved_archs, resolved_xcode)
+    cached = directory / f"InjectionLite-{RELEASE}-{cache_key}.dylib"
+    if cached.is_file() and os.environ.get("HOTRELOADKIT_REBUILD_ENGINE") != "YES":
+        return cached
+
     engine = directory / f"InjectionLite-{RELEASE}-{fingerprint}"
     if not engine.exists():
         with tempfile.TemporaryDirectory(dir=directory) as scratch:
             checkout = Path(scratch) / "upstream"
-            subprocess.run(
-                ["git", "-c", "advice.detachedHead=false", "clone", "--quiet", "--depth", "1",
-                 "--branch", RELEASE, REPOSITORY, checkout], check=True,
-            )
+            try:
+                subprocess.run(
+                    ["git", "-c", "advice.detachedHead=false", "clone", "--quiet", "--depth", "1",
+                     "--branch", RELEASE, REPOSITORY, checkout],
+                    env=env, check=True,
+                )
+            except subprocess.CalledProcessError as error:
+                raise ValueError(
+                    f"Could not download InjectionLite {RELEASE} from {REPOSITORY}. "
+                    "Check internet or proxy access and retry."
+                ) from error
             if output("git", "-C", checkout, "rev-parse", "HEAD") != REVISION:
                 raise ValueError(f"InjectionLite tag {RELEASE} does not match the pinned commit.")
             subprocess.run(["git", "-C", checkout, "apply", patch], check=True)
@@ -89,12 +147,18 @@ def build_engine(directory, env=None):
     build(
         ["xcodebuild", "-scheme", "InjectionLite", "-configuration", "Debug",
          "-destination", "generic/platform=iOS Simulator", "-derivedDataPath", derived,
-         "-onlyUsePackageVersionsFromResolvedFile", f"ARCHS={os.uname().machine}", "ONLY_ACTIVE_ARCH=NO", "build"],
+         "-onlyUsePackageVersionsFromResolvedFile", f"ARCHS={' '.join(resolved_archs)}",
+         "ONLY_ACTIVE_ARCH=NO", "build"],
         directory / "engine.log", engine, env=env,
     )
     if not dylib.is_file():
         raise ValueError(f"Build produced no InjectionLite dylib. See {directory / 'engine.log'}")
-    return dylib
+    with tempfile.TemporaryDirectory(dir=directory) as scratch:
+        copy = Path(scratch) / "InjectionLite.dylib"
+        shutil.copyfile(dylib, copy)
+        subprocess.run(["codesign", "--force", "--sign", "-", copy], env=env, check=True)
+        copy.replace(cached)
+    return cached
 
 
 def events(log, seconds):
@@ -133,23 +197,62 @@ def process_identity(pid):
     return result.stdout.strip()
 
 
+def prune_sessions(state, keep=10, preserve=None):
+    protected = set()
+    if preserve:
+        protected.add(preserve)
+    try:
+        current = (state / "current").read_text().strip()
+        if current:
+            protected.add(current)
+    except OSError:
+        pass
+
+    sessions = []
+    for session in state.glob("session-*"):
+        if session.is_symlink() or not session.is_dir():
+            continue
+        try:
+            mtime = session.stat().st_mtime_ns
+        except OSError:
+            continue
+        sessions.append((mtime, session))
+    sessions.sort(reverse=True)
+
+    kept = 0
+    for _, session in sessions:
+        if session.name in protected:
+            kept += 1
+            continue
+        if kept < keep:
+            kept += 1
+            continue
+        metadata = session_metadata(session)
+        if metadata is not None:
+            try:
+                if is_current_process(metadata):
+                    continue
+            except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+                pass
+        shutil.rmtree(session, ignore_errors=True)
+
+
+def prepare_xcode_env(source_env=None):
+    source = os.environ if source_env is None else source_env
+    names = ("PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "DEVELOPER_DIR", "TOOLCHAINS") + PROXY_ENV_NAMES
+    return {name: source[name] for name in names if name in source}
+
+
 def prepare_xcode(args, root, state):
     sources = [under(root, source) for source in args.source]
     if not all(source.is_dir() for source in sources):
         raise ValueError("Each watched source root must be a directory in the project.")
 
     # The nested engine build must select its own SDK and output paths.
-    names = ("PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "DEVELOPER_DIR", "TOOLCHAINS")
-    env = {name: os.environ[name] for name in names if name in os.environ}
-    engine = build_engine(state, env=env)
-    digest = hashlib.sha256(engine.read_bytes()).hexdigest()[:16]
-    dylib = state / f"InjectionLite-{digest}.dylib"
-    if not dylib.is_file():
-        with tempfile.TemporaryDirectory(dir=state) as scratch:
-            copy = Path(scratch) / "InjectionLite.dylib"
-            shutil.copyfile(engine, copy)
-            subprocess.run(["codesign", "--force", "--sign", "-", copy], check=True)
-            copy.rename(dylib)
+    env = prepare_xcode_env(os.environ)
+    archs = simulator_archs(os.environ)
+    xcode_id = xcode_build_identity(os.environ)
+    dylib = build_engine(state, env=env, archs=archs, xcode_id=xcode_id)
 
     resources = Path(os.environ["TARGET_BUILD_DIR"]) / os.environ["UNLOCALIZED_RESOURCES_FOLDER_PATH"]
     resources.mkdir(parents=True, exist_ok=True)
@@ -161,8 +264,10 @@ def prepare_xcode(args, root, state):
         "state": str(state),
         "sourceRoots": [str(source) for source in sources],
         "buildLogs": str(Path(os.environ["BUILD_DIR"]).parent.parent / "Logs" / "Build"),
+        "supportVersion": VERSION,
     }) + "\n")
     pending.replace(config)
+    prune_sessions(state)
 
 
 def simulator_settings(checkout):
@@ -207,6 +312,14 @@ def choose(items, description, option):
     return items[int(answer) - 1]
 
 
+def ruby_has_xcodeproj():
+    result = subprocess.run(
+        ["ruby", "-e", "gem 'xcodeproj', '>= 1.28.1'; require 'xcodeproj'"],
+        capture_output=True, text=True,
+    )
+    return result.returncode == 0
+
+
 def setup(args, root, state):
     project = under(root, args.project)
     if project.suffix != ".xcodeproj" or not (project / "project.pbxproj").is_file():
@@ -237,10 +350,11 @@ def setup(args, root, state):
                "xcode-prepare", "--project-root", from_srcroot(root), "--validate-settings"]
     for source in sources:
         command += ["--source", from_srcroot(source)]
-    script = '''[ "$CONFIGURATION" = Debug ] && [ "$PLATFORM_NAME" = iphonesimulator ] || exit 0
+    configuration = args.configuration
+    script = f'''[ "$CONFIGURATION" = {shlex.quote(configuration)} ] && [ "$PLATFORM_NAME" = iphonesimulator ] || exit 0
 [ "$HOTRELOADKIT_SKIP_XCODE_PREPARE" != YES ] || exit 0
 if [ "$ENABLE_USER_SCRIPT_SANDBOXING" != NO ]; then
-    echo "error: HotReloadKit requires ENABLE_USER_SCRIPT_SANDBOXING = NO for Debug iOS Simulator builds." >&2
+    echo "error: HotReloadKit requires ENABLE_USER_SCRIPT_SANDBOXING = NO for {configuration} iOS Simulator builds." >&2
     exit 1
 fi
 cd "$SRCROOT" || exit 1
@@ -249,22 +363,52 @@ cd "$SRCROOT" || exit 1
     command = ["ruby", CHECKOUT / "Tools/Xcode/setup.rb", project, args.target, support, script,
                json.dumps(simulator_settings(CHECKOUT))]
     if from_xcode:
-        result = install_from_xcode(command, support, env, state)
+        result = install_from_xcode(command, support, env, state, configuration)
         if result == 0:
-            print(f"Target: {args.target} (Debug iOS Simulator)")
+            print(f"Target: {args.target} ({configuration} iOS Simulator)")
             print("Watched Swift source directories:")
             for source in sources:
                 print(f"  {source.relative_to(root).as_posix()}")
             print("Next: add the SwiftUI modifier or UIKit handler, run on a Simulator, then save a Swift edit.")
         return result
     if not args.apply:
-        return subprocess.run([*command, "preview"]).returncode
+        return subprocess.run([*command, "preview", configuration]).returncode
 
     lock_dir = under(root, ".build/hotreloadkit")
     lock_dir.mkdir(parents=True, exist_ok=True)
     with (lock_dir / "setup.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return subprocess.run([*command, "apply"]).returncode
+        return subprocess.run([*command, "apply", configuration]).returncode
+
+
+def uninstall(args, root, state):
+    project = under(root, args.project)
+    if project.suffix != ".xcodeproj" or not (project / "project.pbxproj").is_file():
+        raise ValueError(f"Choose an .xcodeproj in this project: {project}")
+
+    setup_script = CHECKOUT / "Tools/Xcode/setup.rb"
+    if not setup_script.is_file():
+        raise ValueError(
+            f"Missing {setup_script}. Re-run uninstall from a HotReloadKit checkout or refreshed Support folder."
+        )
+
+    if args.tool_cache or not ruby_has_xcodeproj():
+        cache = (args.tool_cache or state / "setup-tools").resolve()
+        env = setup_environment(cache)
+        ruby_bin = "/usr/bin/ruby"
+    else:
+        env = None
+        ruby_bin = "ruby"
+
+    mode = "apply" if args.apply else "preview"
+    command = [ruby_bin, setup_script, "--uninstall", project, args.target or "", args.configuration, mode]
+    if not args.apply:
+        return subprocess.run(command, env=env).returncode
+
+    state.mkdir(parents=True, exist_ok=True)
+    with (state / "setup.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return subprocess.run(command, env=env).returncode
 
 
 def setup_environment(cache):
@@ -287,15 +431,15 @@ def setup_environment(cache):
     return env
 
 
-def install_from_xcode(command, support, env, state):
+def install_from_xcode(command, support, env, state, configuration="Debug"):
     state.mkdir(parents=True, exist_ok=True)
     with (state / "setup.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         command[0] = "/usr/bin/ruby"
-        if subprocess.run([*command, "check"], env=env).returncode:
+        if subprocess.run([*command, "check", configuration], env=env).returncode:
             return 2
         files = [
-            "hotreloadkit", "Tools/Xcode/HotReloadKit-Debug.xcconfig",
+            "hotreloadkit", "Tools/Xcode/HotReloadKit-Debug.xcconfig", "Tools/Xcode/setup.rb",
             "Tools/InjectionLite/injection-lite.patch", "Tools/InjectionLite/HotReloadSession.swift",
             "Tools/InjectionLite/Package.resolved", "Tools/InjectionLite/LICENSE.InjectionLite",
         ]
@@ -307,7 +451,13 @@ def install_from_xcode(command, support, env, state):
                 shutil.copyfile(CHECKOUT / relative, pending)
                 pending.chmod(0o755 if relative == "hotreloadkit" else 0o644)
                 pending.replace(destination)
-        return subprocess.run([*command, "xcode"], env=env).returncode
+        version_file = support / "VERSION"
+        with tempfile.TemporaryDirectory(dir=support) as scratch:
+            pending = Path(scratch) / "VERSION"
+            pending.write_text(f"{VERSION}\n")
+            pending.chmod(0o644)
+            pending.replace(version_file)
+        return subprocess.run([*command, "xcode", configuration], env=env).returncode
 
 
 def launch(args, root, state):
@@ -327,8 +477,9 @@ def launch(args, root, state):
     dylib = build_engine(state)
     session = Path(tempfile.mkdtemp(prefix="session-", dir=state))
     derived = state / "AppDerivedData" / args.simulator.upper()
+    configuration = args.configuration
     command = [
-        "xcodebuild", "-project", project, "-scheme", args.scheme, "-configuration", "Debug",
+        "xcodebuild", "-project", project, "-scheme", args.scheme, "-configuration", configuration,
         "-destination", f"platform=iOS Simulator,id={args.simulator}", "-derivedDataPath", derived,
         "-resultBundlePath", session / "Build.xcresult",
         "OTHER_LDFLAGS=$(inherited) -Xlinker -interposable",
@@ -336,7 +487,7 @@ def launch(args, root, state):
         "ENABLE_DEBUG_DYLIB=NO", "SWIFT_ENABLE_BATCH_MODE=NO", "HOTRELOADKIT_SKIP_XCODE_PREPARE=YES", "build",
     ]
     build(command, session / "build.log", project.parent)
-    app = derived / "Build/Products/Debug-iphonesimulator" / args.product
+    app = derived / f"Build/Products/{configuration}-iphonesimulator" / args.product
     with (app / "Info.plist").open("rb") as stream:
         bundle_id = plistlib.load(stream)["CFBundleIdentifier"]
     activity_logs = list((derived / "Logs/Build").glob("*.xcactivitylog"))
@@ -388,12 +539,13 @@ def launch(args, root, state):
     pointer = state / "current.tmp"
     pointer.write_text(session.name + "\n")
     pointer.replace(state / "current")
+    prune_sessions(state, preserve=session.name)
     print(f"Ready. Reload events: {log}")
 
 
 def current_session(state, args):
     if args.session or args.bundle_id or args.simulator:
-        matches = []
+        candidates = []
         for session in state.glob("session-*"):
             if session.is_symlink() or (args.session and session.name != args.session):
                 continue
@@ -404,12 +556,12 @@ def current_session(state, args):
                 continue
             if args.simulator and metadata["simulator_udid"].upper() != args.simulator.upper():
                 continue
-            matches.append((
-                is_current_process(metadata),
-                (session / "session.json").stat().st_mtime_ns,
-                session,
-            ))
-        return max(matches)[2] if matches else None
+            candidates.append(((session / "session.json").stat().st_mtime_ns, session, metadata))
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for _, session, metadata in candidates:
+            if is_current_process(metadata):
+                return session
+        return candidates[0][1] if candidates else None
 
     try:
         name = (state / "current").read_text().strip()
@@ -530,21 +682,54 @@ def wait(args, root, state):
                       **fields)
 
     log = session / "events.jsonl"
+    metadata = session_metadata(session)
     fields.update(session_id=session.name, event_log=str(log))
-    if args.json:
-        if not is_watched(source, session_metadata(session)):
-            return report(args, "unwatched", 2, f"This session does not watch {source}.", **fields)
+    if not is_watched(source, metadata):
+        return report(args, "unwatched", 2, f"This session does not watch {source}.", **fields)
 
-    for event in events(log, args.timeout):
+    def check_event(event):
         if event.get("source") != fields["source"]:
-            continue
+            return None
         event_mtime = event["source_mtime_ns"]
         if event_mtime < mtime or (args.json and event_mtime > mtime):
-            continue
+            return None
         if event["stage"] == "reloaded":
             return report(args, "reloaded", 0, event=event, **fields)
         if event["stage"] == "failed":
             return report(args, "failed", 1, event["diagnostics"].rstrip(), event=event, **fields)
+        return None
+
+    deadline = time.monotonic() + args.timeout
+    last_liveness_check = 0.0
+    with log.open() as stream:
+        while True:
+            offset = stream.tell()
+            line = stream.readline()
+            if line.endswith("\n"):
+                outcome = check_event(json.loads(line))
+                if outcome is not None:
+                    return outcome
+                continue
+            stream.seek(offset)
+            now = time.monotonic()
+            if metadata is not None and (last_liveness_check == 0.0 or now - last_liveness_check >= 0.5):
+                last_liveness_check = now
+                if not is_current_process(metadata):
+                    final_line = stream.readline()
+                    while final_line.endswith("\n"):
+                        outcome = check_event(json.loads(final_line))
+                        if outcome is not None:
+                            return outcome
+                        final_line = stream.readline()
+                    return report(
+                        args, "stopped", 2,
+                        "The hot-reload app process has stopped. Relaunch it.",
+                        **fields,
+                    )
+            remaining = deadline - now
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
     return report(args, "timeout", 2,
                   f"Timed out waiting for {source}. Check that the app is running and the file is in a watched "
                   f"source directory. Relaunch after structural changes. Events: {log}", **fields)
@@ -552,6 +737,7 @@ def wait(args, root, state):
 
 def main():
     parser = argparse.ArgumentParser(description="Hot reload for iOS Simulator apps")
+    parser.add_argument("--version", action="version", version=f"hotreloadkit {VERSION}")
     parser.add_argument("--state-dir", default=".build/hotreloadkit")
     commands = parser.add_subparsers(dest="action", required=True)
     start = commands.add_parser("launch", help="Build and launch a Debug app on a booted iOS Simulator")
@@ -560,6 +746,7 @@ def main():
     start.add_argument("--product", required=True)
     start.add_argument("--source", action="append", required=True)
     start.add_argument("--simulator", required=True)
+    start.add_argument("--configuration", default="Debug")
     start.add_argument("--build-only", action="store_true")
     xcode = commands.add_parser("xcode-prepare", help="Prepare hot reload from an Xcode Run Script build phase")
     xcode.add_argument("--source", action="append", required=True)
@@ -569,12 +756,20 @@ def main():
     installer.add_argument("--project", required=True, type=lambda value: Path(value).absolute())
     installer.add_argument("--target", required=True)
     installer.add_argument("--source", required=True, action="append", type=lambda value: Path(value).absolute())
+    installer.add_argument("--configuration", default="Debug")
     installer.add_argument("--apply", action="store_true", help="Write the previewed Xcode configuration")
     plugin = commands.add_parser("xcode-install", help="Configure a target that already links the package")
     plugin.add_argument("--project", type=lambda value: Path(value).absolute())
     plugin.add_argument("--target")
     plugin.add_argument("--source", action="append", default=[], type=lambda value: Path(value).absolute())
+    plugin.add_argument("--configuration", default="Debug")
     plugin.add_argument("--tool-cache", type=Path)
+    remover = commands.add_parser("uninstall", help="Preview or remove hot reload from an Xcode app target")
+    remover.add_argument("--project", type=lambda value: Path(value).absolute())
+    remover.add_argument("--target")
+    remover.add_argument("--configuration", default="Debug")
+    remover.add_argument("--apply", action="store_true", help="Write the previewed removal")
+    remover.add_argument("--tool-cache", type=Path)
     status_parser = commands.add_parser("status", help="Check the current hot-reload session")
     diagnostics = commands.add_parser("doctor", help="Diagnose the running session or a Swift file")
     diagnostics.add_argument("file", nargs="?", type=lambda value: Path(value).absolute())
@@ -598,12 +793,18 @@ def main():
     try:
         if args.action == "xcode-prepare" and args.validate_settings:
             validate_xcode_settings()
-        if args.action == "xcode-install" and args.project is None:
-            args.project = choose(sorted(Path.cwd().glob("*.xcodeproj")), "Xcode project", "--project")
+        if args.action in ("xcode-install", "uninstall") and args.project is None:
+            projects = sorted(Path.cwd().glob("*.xcodeproj"))
+            if not projects and args.action == "uninstall" and is_installed_support_launcher():
+                args.project = CHECKOUT.parent.parent
+            else:
+                args.project = choose(projects, "Xcode project", "--project")
         root = project_root(args)
         state = under(root, args.state_dir)
         if args.action in ("setup", "xcode-install"):
             return setup(args, root, state)
+        if args.action == "uninstall":
+            return uninstall(args, root, state)
         if args.action in ("status", "doctor"):
             status, message, fields = session_status(args, state)
             if args.action == "doctor" and status == "ready":

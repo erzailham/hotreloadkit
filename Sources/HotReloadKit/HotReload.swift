@@ -2,6 +2,7 @@ import Combine
 import Foundation
 
 public enum HotReload {
+    static let version = "1.0.0"
     static let event = Notification.Name("SwiftHotReloadEvent")
 
     /// Calls the handler on the main actor after a successful reload in a Debug iOS Simulator build.

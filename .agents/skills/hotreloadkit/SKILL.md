@@ -25,6 +25,7 @@ Save the file, then run `hotreloadkit wait <path/to/File.swift> --session <sessi
 | `reloaded` (exit 0) | The engine applied this save. For a visual claim, inspect the intended screen. If the screen is unavailable, report only the engine result. |
 | `failed` (exit 1) | Read `event.diagnostics`. Fix the reported compile error, save again, and wait for the new result. |
 | `timeout` (exit 2) | Run `hotreloadkit doctor <file> --session <session_id> --json` for the current file and session. A compile still in progress can justify waiting longer with `--timeout <seconds>`. A timeout alone leaves the result unknown. |
+| `stopped` (exit 2) | The app process exited before reloading this save. Relaunch the configured Debug Simulator app and confirm `status --json` is `ready`. |
 | `unwatched` (exit 2) | Check the Swift file against the intended target and its configured source directories. |
 | `no_session` or `error` (exit 2) | Read `message` and check the session again. |
 

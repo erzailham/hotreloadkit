@@ -2,10 +2,11 @@ import SwiftUI
 
 public extension View {
     /// Refreshes this view after a successful reload in a Debug iOS Simulator build.
+    /// - Parameter showsStatus: Shows a top overlay badge with reload timing or compile failures.
     @MainActor
-    func hotreload() -> some View {
+    func hotreload(showsStatus: Bool = false) -> some View {
         #if DEBUG && os(iOS) && targetEnvironment(simulator)
-        HotReloadRoot(showsStatus: false) { self }
+        HotReloadRoot(showsStatus: showsStatus) { self }
         #else
         self
         #endif
@@ -19,19 +20,17 @@ public struct HotReloadRoot<Content: View>: View {
     #if DEBUG && os(iOS) && targetEnvironment(simulator)
     @State private var revision = 0
     @State private var status: String?
+    private let showsStatus: Bool
     #endif
 
     private let content: () -> Content
-    private let showsStatus: Bool
 
-    public init(@ViewBuilder content: @escaping () -> Content) {
-        self.init(showsStatus: true, content: content)
-    }
-
-    fileprivate init(showsStatus: Bool, @ViewBuilder content: @escaping () -> Content) {
-        self.showsStatus = showsStatus
+    /// Creates a reload container around the given view hierarchy.
+    /// - Parameter showsStatus: Shows a top overlay badge with reload timing or compile failures.
+    public init(showsStatus: Bool = true, @ViewBuilder content: @escaping () -> Content) {
         self.content = content
         #if DEBUG && os(iOS) && targetEnvironment(simulator)
+        self.showsStatus = showsStatus
         XcodeReload.start()
         #endif
     }
@@ -73,8 +72,8 @@ public struct HotReloadRoot<Content: View>: View {
         #endif
     }
 
-    #if DEBUG && os(iOS) && targetEnvironment(simulator)
-    private static func failureSummary(_ diagnostic: String?) -> String {
+    #if DEBUG
+    static func failureSummary(_ diagnostic: String?) -> String {
         let lines = diagnostic?.split(separator: "\n") ?? []
         guard let first = lines.first(where: { $0.contains("error:") }) ?? lines.first else {
             return "Reload failed"

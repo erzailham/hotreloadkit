@@ -10,6 +10,10 @@ let package = Package(
     ],
     targets: [
         .target(name: "HotReloadKit"),
+        .testTarget(
+            name: "HotReloadKitTests",
+            dependencies: ["HotReloadKit"]
+        ),
         .plugin(
             name: "EnableHotReload",
             capability: .command(

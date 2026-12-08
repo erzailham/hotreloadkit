@@ -48,7 +48,7 @@ final class HotReloadSession {
                 self.emit(stage, attempt: self.attempt)
             }
         }
-        engine.watcher = FileWatcher(roots: [worktree], callback: { [weak self, weak engine] files in
+        engine.watcher = FileWatcher(roots: watchedRoots(), callback: { [weak self, weak engine] files in
             guard let self, let engine else { return }
             for file in files.sorted() {
                 self.reload(file, engine: engine)
@@ -59,6 +59,21 @@ final class HotReloadSession {
             isReady = true
             emit("ready")
         }
+    }
+
+    private func watchedRoots() -> [String] {
+        var candidates = sourceRoots
+        if let warmup {
+            candidates.append(URL(fileURLWithPath: warmup).deletingLastPathComponent().path)
+        }
+        var collapsed: [String] = []
+        for path in Set(candidates).sorted() {
+            if collapsed.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) {
+                continue
+            }
+            collapsed.append(path)
+        }
+        return collapsed.isEmpty ? [worktree] : collapsed
     }
 
     func receiveWarmup(_ changes: NSArray) {

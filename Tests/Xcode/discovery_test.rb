@@ -15,7 +15,8 @@ class DiscoveryTest < Minitest::Test
       project.new_target(:application, 'Desktop', :osx, '12.0')
 
       shared = project.main_group.new_group('Shared', 'Shared Views')
-      app.add_file_references([shared.new_file('Card.swift')])
+      nested = shared.new_group('Nested', 'Nested')
+      app.add_file_references([shared.new_file('Card.swift'), nested.new_file('Row.swift')])
       screens = project.new(Xcodeproj::Project::Object::PBXFileSystemSynchronizedRootGroup)
       screens.path = 'Screens'
       project.main_group.children << screens

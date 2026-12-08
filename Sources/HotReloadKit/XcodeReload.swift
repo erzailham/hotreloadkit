@@ -5,7 +5,7 @@ import Foundation
 @MainActor
 enum XcodeReload {
     private static let started: Void = {
-        guard getenv("SWIFT_HOT_RELOAD_LOG") == nil else { return }
+        guard shouldStart() else { return }
         guard #available(iOS 16, *) else {
             NSLog("HotReloadKit requires an iOS 16 or newer Simulator for hot reload.")
             return
@@ -17,6 +17,13 @@ enum XcodeReload {
 
         do {
             let config = try JSONDecoder().decode(Configuration.self, from: Data(contentsOf: url))
+            if let supportVersion = config.supportVersion, supportVersion != HotReload.version {
+                NSLog(
+                    "HotReloadKit support files are version %@, while the Swift package is %@. Run xcode-install again to refresh them.",
+                    supportVersion,
+                    HotReload.version
+                )
+            }
             try startSession(config)
         } catch {
             NSLog("HotReloadKit could not start: %@", error.localizedDescription)
@@ -29,9 +36,10 @@ enum XcodeReload {
         let state: String
         let sourceRoots: [String]
         let buildLogs: String
+        let supportVersion: String?
     }
 
-    private struct Session: Encodable {
+    private struct Session: Codable {
         let bundle_id: String
         let simulator_udid: String
         let pid: Int32
@@ -40,14 +48,73 @@ enum XcodeReload {
         let started_at: TimeInterval
     }
 
+    private struct SessionProcess: Decodable {
+        let pid: Int32?
+    }
+
     private struct EngineLoadError: LocalizedError {
         let detail: String
 
         var errorDescription: String? { "Could not load the reload engine. \(detail)" }
     }
 
+    static func shouldStart(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        guard environment["SWIFT_HOT_RELOAD_LOG"] == nil else { return false }
+        guard environment["XCODE_RUNNING_FOR_PREVIEWS"] != "1" else { return false }
+        guard environment["XCTestConfigurationFilePath"] == nil,
+              environment["XCTestBundlePath"] == nil else { return false }
+        return true
+    }
+
     static func start() {
         _ = started
+    }
+
+    static func pruneSessions(in state: URL, keeping maxCount: Int = 10, preserving current: String? = nil) {
+        let fileManager = FileManager.default
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey]
+        guard let entries = try? fileManager.contentsOfDirectory(
+            at: state,
+            includingPropertiesForKeys: Array(keys),
+            options: .skipsHiddenFiles
+        ) else { return }
+
+        let sessions = entries.compactMap { url -> (url: URL, modified: Date)? in
+            guard url.lastPathComponent.hasPrefix("session-"),
+                  let values = try? url.resourceValues(forKeys: keys),
+                  values.isDirectory == true,
+                  values.isSymbolicLink != true else { return nil }
+            return (url, values.contentModificationDate ?? .distantPast)
+        }.sorted { $0.modified > $1.modified }
+
+        var kept = 0
+        for entry in sessions {
+            let name = entry.url.lastPathComponent
+            if name == current {
+                kept += 1
+                continue
+            }
+            if kept < maxCount {
+                kept += 1
+                continue
+            }
+            if isSessionProcessAlive(in: entry.url) {
+                continue
+            }
+            try? fileManager.removeItem(at: entry.url)
+        }
+    }
+
+    private static func isSessionProcessAlive(in session: URL) -> Bool {
+        let metadataURL = session.appendingPathComponent("session.json")
+        guard let data = try? Data(contentsOf: metadataURL),
+              let metadata = try? JSONDecoder().decode(SessionProcess.self, from: data),
+              let pid = metadata.pid,
+              pid > 0 else { return false }
+        if kill(pid, 0) == 0 {
+            return true
+        }
+        return errno == EPERM
     }
 
     private static func startSession(_ config: Configuration) throws {
@@ -81,6 +148,7 @@ enum XcodeReload {
 
         try Data((session.lastPathComponent + "\n").utf8)
             .write(to: state.appendingPathComponent("current"), options: .atomic)
+        pruneSessions(in: state, preserving: session.lastPathComponent)
     }
 }
 #endif
